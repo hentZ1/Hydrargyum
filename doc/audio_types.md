@@ -1,6 +1,6 @@
 # Constantes de áudio (`audio_types`)
 
-O módulo `src/modules/audio_types/mod.rs` é a fonte única dos valores compartilhados entre captura, codec, NetEq e transporte futuro. Ele não depende de `cpal`, Opus ou rede.
+O módulo `src/modules/audio_types/mod.rs` é a fonte única dos valores compartilhados entre captura, codec, NetEq e transporte WebRTC. Ele não depende de `cpal`, Opus ou rede.
 
 ## Conteúdo
 

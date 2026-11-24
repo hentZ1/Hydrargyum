@@ -1,18 +1,21 @@
 # Testes
 
-A suíte é dividida entre testes de lógica pura, que rodam no CI sem placa de som, e um teste manual de hardware. O comando `cargo test` executa todos os testes de lógica e marca o de hardware como `ignored`.
+A suíte é dividida entre testes de lógica pura, testes de integração de rede, que rodam no CI sem placa de som, e um teste manual de hardware. O comando `cargo test` executa todos os testes de lógica/rede e marca o de hardware como `ignored`.
 
 ## Matriz atual
 
 | Arquivo | Testes | Precisa de hardware? | O que cobre |
 |---|---:|---|---|
+| testes unitários em `src/` | 19 | Não | Roster, admissão, eleição, protocolo e constantes |
 | `tests/codec_tests.rs` | 3 | Não | Warmup, frames completos e resto entre chamadas do `AudioEncoder` |
 | `tests/neteq_tests.rs` | 1 | Não | Decodificação real de Opus + NetEq com senoide de 1 kHz |
 | `tests/receiver_tests.rs` | 1 | Não | Criação e parada do `AudioReceiver` com ring real |
 | `tests/stream_tests.rs` | 4 | Não | `fill_underrun` em leitura parcial, completa, vazia e `filled` acima do tamanho |
+| `tests/network_tests.rs` | 6 | Não | Malha, admissão, capacidade e failover com Rendezvous em memória |
+| `tests/mesh_media_tests.rs` | 1 | Não | Pacote Opus atravessa uma `TrackLocalStaticSample` direta |
 | `tests/hardware_tests.rs` | 1 (`ignored`) | Sim | Captura do microfone, contagem de amostras e resposta à voz |
 
-Total padrão do `cargo test`: **9 testes de lógica** + 1 ignorado.
+Total padrão do `cargo test`: **35 testes ativos** + 1 ignorado.
 
 ## Comandos
 
@@ -25,12 +28,15 @@ cargo test --test codec_tests
 cargo test --test neteq_tests
 cargo test --test receiver_tests
 cargo test --test stream_tests
+cargo test --test network_tests
+cargo test --test mesh_media_tests
 
 # Teste manual de hardware (interativo)
 cargo test --test hardware_tests -- --ignored --nocapture
 
-# Ver a saída dos testes de NetEq
+# Ver a saída dos testes de NetEq ou de rede
 cargo test --test neteq_tests -- --nocapture
+cargo test --test network_tests -- --nocapture
 ```
 
 ## `codec_tests.rs`
@@ -113,6 +119,35 @@ Testa `fill_underrun` sem `cpal`:
 
 Esses testes garantem que underrun não deixa lixo antigo no buffer de saída.
 
+## `network_tests.rs`
+
+Sobe um `RendezvousServer` em memória e sessões com `enable_audio = false`. O
+transporte WebRTC usa candidatos locais, sem STUN. Os seis testes cobrem:
+
+1. **`dois_peers_estabelecem_malha_e_desconectam_graciosamente`** — dois peers
+   chegam a uma conexão direta cada; `Ctrl-C` remove o roster corretamente.
+2. **`entradas_simultaneas_convergem_sem_split_brain`** — vários `JoinRequest`
+   concorrentes produzem um único host e um roster convergente.
+3. **Nono participante** — oito peers formam 28 links (7 por peer) e o nono
+   recebe `SessionError::JoinRejected(RejectReason::RoomFull)`.
+4. **`failover_abrupto_elege_o_membro_vivo_mais_antigo`** — matar o host elege
+   o membro vivo com menor `(join_timestamp, peer_id)`.
+5. **`host_gracioso_transfere_para_o_mais_antigo`** — a saída graciosa usa
+   `HostTransfer` e incrementa o `epoch`.
+6. **`timeout_de_heartbeat_dispara_eleicao_sem_peerleft`** — bloqueia o runtime
+   do host para provar que a eleição acontece só pelo timeout, sem `PeerLeft`.
+   Esse teste usa `peer_timeout` de 2 s; o padrão de produção é 3,5 s.
+
+## `mesh_media_tests.rs`
+
+### `pacote_opus_atravessa_a_track_direta`
+
+Cria duas `PeerConnection`s locais, adiciona uma `TrackLocalStaticSample` e
+verifica que dois payloads Opus chegam do outro lado com o mesmo SSRC, sequence
+numbers consecutivos, payload type 111 e timestamp avançando `FRAME_SIZE` (960)
+entre pacotes. Não usa `cpal`; prova que o caminho de mídia do transporte está
+ligado à track e que o packetizer mantém o relógio RTP entre escritas.
+
 ## `hardware_tests.rs`
 
 ### `mic_samples_and_voice_are_received`
@@ -155,9 +190,13 @@ cargo test --test hardware_tests -- --ignored --nocapture
 
 ## Limitações da suíte
 
-- Não há teste de integração completo captura → encoder → NetEq → reprodução com hardware.
+- Não há teste de integração completo captura → encoder → rede → NetEq →
+  reprodução com hardware.
 - Não há teste de múltiplos participantes no `JitterEngine`.
 - Não há teste de fila cheia (`push_packet` retornando `false`).
 - Não há teste de perda/reordenação de pacotes no NetEq.
-- Não há teste de RTP/SDP/transporte, porque essa camada ainda não existe.
+- Não há teste com TURN nem com NAT real; os testes de rede usam candidatos
+  locais.
+- Não há teste de split-brain sob partição arbitrária; apenas a convergência
+  normal é verificada.
 - O teste de hardware depende do ambiente e não é determinístico.

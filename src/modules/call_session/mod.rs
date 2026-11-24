@@ -398,6 +398,16 @@ impl CallSession {
                 self_participant_id,
                 roster,
             } => {
+                // A admissão é autoridade exclusiva do host. Sem esta
+                // verificação, qualquer peer poderia forjar um JoinAccepted e
+                // inserir o peer local em um roster que o host não aprovou.
+                if from != roster.host_id {
+                    log::warn!(
+                        "peer {from}: JoinAccepted ignorado; host anunciado é {}",
+                        roster.host_id
+                    );
+                    return Ok(());
+                }
                 self.on_join_accepted(self_participant_id, roster).await?;
             }
             SignalPayload::JoinRejected { reason } => {

@@ -1,8 +1,8 @@
 # Hydrargyum — guia de código e operação
 
-Este diretório documenta a parte de áudio local do Hydrargyum: captura, ring buffers, encoder Opus, recepção com NetEq e reprodução. O objetivo é servir como guia de leitura do código e de operação do projeto.
+Este diretório documenta o Hydrargyum: o caminho local de áudio (captura, ring buffers, encoder Opus, recepção com NetEq e reprodução) e a camada de rede P2P (Rendezvous, malha WebRTC, roster e failover de host). O objetivo é servir como guia de leitura do código e de operação do projeto.
 
-> **Estado atual:** a parte de áudio local está implementada. `webrtc_transport/`, `signaling/` e `call_session/` ainda não existem. `src/main.rs` está vazio; neste momento o projeto é usado como biblioteca e pelos testes.
+> **Estado atual:** o MVP de rede está implementado: malha completa de 2 a 8 participantes, sinalização WebSocket, tracks Opus, heartbeat, eleição determinística de host e binários de cliente/servidor. Veja [Arquitetura](arquitetura.md) e [Operação](operacao.md).
 
 ## Índice
 
@@ -18,20 +18,23 @@ Este diretório documenta a parte de áudio local do Hydrargyum: captura, ring b
 ## Começo rápido
 
 ```bash
-# Compilar
+# Compilar os dois binários
 cargo build
 
-# Rodar toda a suíte de lógica pura
+# Rodar toda a suíte (rede incluída)
 cargo test
 
-# Formatação
+# Formatação e lint
 cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 
 # Teste manual de microfone (precisa de placa de som e interação)
 cargo test --test hardware_tests -- --ignored --nocapture
 ```
 
 O teste de hardware é interativo: ele pede silêncio e depois voz. Ele não roda no CI.
+
+Para uma chamada local rápida, veja [Operação](operacao.md#executando-uma-chamada).
 
 ## Visão geral em uma tela
 
@@ -53,9 +56,18 @@ Recepção:
     -> JitterEngine
     -> um NetEq por participante
     -> NetEqOpusDecoder (Opus -> f32)
+    -> mix_frame (soma dos participantes)
     -> AudioProducer (ring buffer de reprodução)
     -> callback de saída do cpal
     -> alto-falante
+
+Rede (malha completa):
+  encoder Opus
+    -> MeshTransport::broadcast_audio
+    -> uma TrackLocalStaticSample por peer
+    -> RTP/SRTP direto
+  Rendezvous (WebSocket)
+    -> apenas admissão, roster, SDP e ICE
 ```
 
 ## Invariantes do projeto
@@ -76,7 +88,8 @@ Regras que não devem ser quebradas:
 - Callbacks de dados do `cpal` não alocam, não travam mutex, não fazem I/O e não usam `println!`.
 - O ring buffer tem tamanho fixo; não redimensionar durante a operação.
 - O caminho de recepção é exclusivamente NetEq; não existe mais um `AudioDecoder` separado.
-- O host (SFU) encaminha payload cifrado sem decodificar; a decodificação é do cliente.
+- A mídia é sempre P2P; o host coordena admissão/roster e nunca encaminha áudio.
+- O Rendezvous só transporta sinalização; nenhum payload Opus passa por ele.
 - Constantes de tempo são derivadas da taxa, não números soltos.
 
 ## Ordem de leitura sugerida
@@ -86,18 +99,18 @@ Regras que não devem ser quebradas:
 3. `codec` — entenda como o áudio capturado vira pacotes Opus.
 4. `jitter_buffer` — entenda como os pacotes recebidos viram áudio reproduzível.
 5. `testes` — veja o que já é garantido e como rodar cada verificação.
-6. `operacao` — use os exemplos de montagem, ajuste e diagnóstico.
+6. `operacao` — use os exemplos de execução, ajuste e diagnóstico.
 
 ## O que este guia não cobre
 
-- Transporte WebRTC, ICE/DTLS/SRTP, signaling e cifragem ponta a ponta: ainda não implementados.
+- TURN, reconexão automática e consenso contra partições: ainda não implementados.
 - Seleção de dispositivo de áudio: o código usa sempre o dispositivo padrão do sistema.
 - Interface gráfica/Tauri: ainda não faz parte deste repositório.
-- Mixagem no host: o host é um SFU; ele encaminha, não mixa.
+- Chat de texto e cifragem E2E adicional: fora do MVP.
 
 ## Manutenção
 
-Quando o código mudar, atualize o arquivo correspondente e o “Registro de progresso” em `HYDRARGYUM_AUDIO_AGENT.md`. Se uma constante mudar, procure todos os usos com:
+Quando o código mudar, atualize o arquivo correspondente. Para a camada de rede, a especificação normativa é `CONTEXT_WEBRTC.md`. Se uma constante mudar, procure todos os usos com:
 
 ```bash
 rg -n "SAMPLE_RATE|FRAME_MS|FRAME_SIZE|OPUS_PAYLOAD_TYPE" src tests

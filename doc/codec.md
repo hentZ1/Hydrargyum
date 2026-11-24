@@ -121,7 +121,7 @@ input_stream.play()?;
 loop {
     let packets = encoder.process()?;
     for packet in packets {
-        // Enviar `packet` para a rede (futuro webrtc_transport).
+        // `call_session` envia `packet` via MeshTransport::broadcast_audio.
         let _ = packet;
     }
 

@@ -64,7 +64,7 @@ Codec de áudio de baixa latência usado para voz. O projeto usa `opus::Encoder`
 Taxa de bits do codec. O projeto não configura bitrate explicitamente; usa o padrão do Opus.
 
 **Pacote Opus**
-Bytes produzidos pelo encoder para um frame. O encoder devolve `Vec<u8>` por frame; o payload é enviado pela rede (futuro).
+Bytes produzidos pelo encoder para um frame. O encoder devolve `Vec<u8>` por frame; o payload é copiado para uma track WebRTC por peer.
 
 **Application::Voip**
 Modo do Opus otimizado para voz. Prioriza inteligibilidade e latência em vez de fidelidade musical.
@@ -75,7 +75,7 @@ Modo do Opus otimizado para voz. Prioriza inteligibilidade e latência em vez de
 Protocolo que carrega mídia em tempo real, com número de sequência, timestamp, SSRC e payload type.
 
 **SRTP**
-Versão cifrada do RTP. Protege cada salto (cliente ↔ host) com DTLS.
+Versão cifrada do RTP. Protege cada conexão direta entre dois peers, com chaves negociadas por DTLS.
 
 **DTLS**
 Handshake de criptografia usado pelo WebRTC para negociar chaves do SRTP.
@@ -123,26 +123,44 @@ Quantidade de áudio que o `AudioReceiver` tenta manter no ring de reprodução.
 
 ## Topologia
 
+**Malha completa (full mesh)**
+Cada participante tem uma conexão direta com todos os outros. Com `n` peers são `n(n-1)/2` conexões; o Hydrargyum aceita de 2 a 8.
+
 **SFU (Selective Forwarding Unit)**
-Servidor que recebe fluxos de mídia e os repassa aos outros participantes sem mixar. No Hydrargyum, o host é um SFU simples: encaminha o payload cifrado, não decodifica.
+Servidor que recebe fluxos de mídia e os repassa aos outros participantes sem mixar. O Hydrargyum **não** usa SFU no MVP: a mídia é sempre P2P.
 
 **Host**
-Participante que coordena a chamada e atua como SFU. Não é um servidor de mixagem.
+Participante que coordena admissão, capacidade, roster, heartbeat e sucessão. Não encaminha nem mixa áudio. O host é efêmero e pode mudar durante a chamada.
 
 **P2P (peer-to-peer)**
-Comunicação direta entre participantes. O Hydrargyum não usa malha P2P completa; usa host/SFU.
+Comunicação direta entre participantes. No Hydrargyum, o áudio trafega diretamente entre cada par de peers.
+
+**Rendezvous**
+Servidor WebSocket mínimo que registra salas e encaminha envelopes de admissão, SDP e ICE. Não vê mídia e não decide quem é host.
+
+**Roster**
+Lista replicada de membros da sala, com `peer_id`, `participant_id` e `join_timestamp`. A ordem canônica é `(join_timestamp, peer_id)`.
+
+**Epoch**
+Contador que aumenta a cada troca de host. Mensagens de um host com `epoch` menor são descartadas (*fencing*).
+
+**Heartbeat**
+Mensagem periódica no DataChannel de controle. O timeout padrão é 3,5 s; sem heartbeat, o host é considerado morto e começa a eleição.
+
+**Perfect Negotiation**
+Padrão de negociação WebRTC em que um lado é *polite* e aceita rollback em caso de ofertas simultâneas (*glare*). No Hydrargyum, o peer de menor `PeerId` inicia a oferta e o maior é *polite*.
 
 **E2E (end-to-end)**
-Cifragem ponta a ponta: só os clientes conseguem decifrar o payload; o host vê apenas bytes cifrados.
+Cifragem ponta a ponta além do transporte. O MVP usa apenas DTLS/SRTP por link; não há camada E2E adicional.
 
 **AEAD**
-Cifra autenticada que garante sigilo e integridade juntos (por exemplo, ChaCha20-Poly1305 ou AES-GCM). Ainda é uma decisão em aberto no projeto.
+Cifra autenticada que garante sigilo e integridade juntos (por exemplo, ChaCha20-Poly1305 ou AES-GCM). Ainda é uma decisão em aberto para uma futura camada E2E.
 
 **ICE / STUN**
-ICE descobre caminhos de rede; STUN informa o endereço público atrás de NAT. Ainda não implementados.
+ICE descobre caminhos de rede; STUN informa o endereço público atrás de NAT. Ambos são usados no transporte. TURN ainda não está configurado.
 
 **Offer/Answer**
-Troca de descrições SDP que inicia uma conexão WebRTC. Ainda não implementado.
+Troca de descrições SDP que inicia uma conexão WebRTC. No Hydrargyum, trafega pelo Rendezvous e é aplicada por `PeerLink`.
 
 ## Hardware e bibliotecas
 

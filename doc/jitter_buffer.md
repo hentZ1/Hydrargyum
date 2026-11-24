@@ -355,5 +355,5 @@ Se o timestamp estiver errado, o NetEq pode considerar os pacotes muito atrasado
 - Não há limite explícito de participantes.
 - A mixagem soma todos os participantes e faz clamp; não há ganho por participante, ducking ou VAD.
 - Não há estatísticas expostas de perda/jitter.
-- Não há integração com RTP real ainda; o transporte futuro deve montar os `AudioPacket`s.
+- A integração com RTP real fica em `call_session`/`webrtc_transport`: o pacote recebido é convertido por `make_audio_packet` e entregue via `AudioReceiverHandle`.
 - A fila de comandos é pequena (64); rajadas grandes podem descartar pacotes.
