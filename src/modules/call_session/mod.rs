@@ -10,6 +10,7 @@ pub mod membership;
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval};
@@ -60,7 +61,7 @@ impl Default for SessionConfig {
 }
 
 /// Visão observável da sessão, útil para UI e testes de integração.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SessionStatus {
     pub peer_id: PeerId,
     pub participant_id: Option<ParticipantId>,
@@ -68,6 +69,7 @@ pub struct SessionStatus {
     pub host_id: Option<PeerId>,
     pub connected_peers: Vec<PeerId>,
     pub admitted: bool,
+    pub audio_enabled: bool,
 }
 
 /// Handle para solicitar encerramento gracioso de fora do loop da sessão.
@@ -203,6 +205,7 @@ impl CallSession {
             host_id: membership.host_id(),
             connected_peers: Vec::new(),
             admitted: membership.admitted(),
+            audio_enabled: audio.is_enabled(),
         };
         let (status_tx, _) = watch::channel(status);
 
@@ -1120,6 +1123,7 @@ impl CallSession {
             host_id: self.membership.host_id(),
             connected_peers: self.mesh.connected_peers().await,
             admitted: self.membership.admitted(),
+            audio_enabled: self.audio.is_enabled(),
         }
     }
 

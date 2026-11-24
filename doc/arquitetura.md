@@ -74,6 +74,26 @@ src/
         └── audio_bridge.rs        # único ponto que toca `cpal`/áudio
 ```
 
+A camada desktop fica fora da biblioteca:
+
+```
+src-tauri/
+├── Cargo.toml                     # pacote Tauri separado
+├── tauri.conf.json                # janela e empacotamento
+├── capabilities/default.json      # permissões da janela
+└── src/lib.rs                     # comandos, estado e eventos da UI
+ui/
+├── index.html                     # formulário e painéis
+├── styles.css                     # tema escuro
+└── app.js                         # invoke/listen da API global do Tauri
+```
+
+O app Tauri usa `CallSession`, `SessionStatus` e `RendezvousServer` por meio de
+comandos (`join_call`, `leave_call`, `get_status`, `start_local_server`). O
+frontend é estático, não tem bundler e conversa com o Rust pela API global do
+Tauri. A sessão roda em uma tarefa própria; o status é enviado por
+`session-status` e o fim por `session-ended`.
+
 Os módulos `audio_types`, `audio_io` e `audio_dsp` continuam sendo caixas-pretas.
 O código de rede só usa suas APIs públicas: ring buffers, `AudioEncoder`,
 `AudioReceiverHandle`, `make_audio_packet` e as constantes de protocolo.
@@ -92,6 +112,8 @@ O código de rede só usa suas APIs públicas: ring buffers, `AudioEncoder`,
 | `signaling::server` | Registrar salas e encaminhar envelopes opacos | Não decide host, não guarda histórico, não vê mídia |
 | `webrtc_transport` | Uma `RTCPeerConnection` por par, tracks Opus, ICE e DataChannel | Não conhece `cpal`, ring buffers nem regras de roster |
 | `call_session` | Admissão, roster, heartbeat, eleição e ligação com áudio | Não implementa codec nem jitter buffer |
+| `src-tauri` | Estado da UI, comandos Tauri, eventos e servidor local opcional | Não implementa rede, áudio nem jitter buffer |
+| `ui` | Formulário, status, participantes e registro | Não acessa rede ou hardware diretamente |
 
 ## Planos de comunicação
 
@@ -346,8 +368,8 @@ acima são os usados pelo binário; a biblioteca aceita outros valores.
 - `TransportError` cobre falhas de `PeerConnection`, SDP, ICE e DataChannel.
 - `SessionError` agrega sinalização, transporte, áudio, admissão recusada,
   timeout de entrada, roster inválido e remoção da sala.
-- Os binários inicializam `env_logger` com nível padrão `info`. Use `RUST_LOG`
-  para ajustar, por exemplo `RUST_LOG=hydrargyum=debug`.
+- Os binários e o app Tauri inicializam `env_logger` com nível padrão `info`.
+  Use `RUST_LOG` para ajustar, por exemplo `RUST_LOG=hydrargyum=debug`.
 - Falhas de um link são registradas e removidas localmente; elas não derrubam a
   chamada inteira. O próximo `RosterSnapshot`/`SyncRequest` pode recriar o link.
 
@@ -375,6 +397,6 @@ acima são os usados pelo binário; a biblioteca aceita outros valores.
 - Chat de texto e sincronização de histórico.
 - Cifragem ponta a ponta além do DTLS/SRTP do WebRTC.
 - Seleção explícita de dispositivo de entrada/saída.
-- Interface gráfica ou indicadores de qualidade por participante.
+- Indicadores de qualidade por participante na interface desktop.
 
 Para compilar, executar e diagnosticar, veja [Operação](operacao.md).

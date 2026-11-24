@@ -2,7 +2,7 @@
 
 Este diretório documenta o Hydrargyum: o caminho local de áudio (captura, ring buffers, encoder Opus, recepção com NetEq e reprodução) e a camada de rede P2P (Rendezvous, malha WebRTC, roster e failover de host). O objetivo é servir como guia de leitura do código e de operação do projeto.
 
-> **Estado atual:** o MVP de rede está implementado: malha completa de 2 a 8 participantes, sinalização WebSocket, tracks Opus, heartbeat, eleição determinística de host e binários de cliente/servidor. Veja [Arquitetura](arquitetura.md) e [Operação](operacao.md).
+> **Estado atual:** o MVP de rede está implementado: malha completa de 2 a 8 participantes, sinalização WebSocket, tracks Opus, heartbeat, eleição determinística de host, binários de cliente/servidor e uma interface desktop básica em Tauri (`src-tauri` + `ui`). Veja [Arquitetura](arquitetura.md) e [Operação](operacao.md).
 
 ## Índice
 
@@ -18,8 +18,12 @@ Este diretório documenta o Hydrargyum: o caminho local de áudio (captura, ring
 ## Começo rápido
 
 ```bash
-# Compilar os dois binários
+# Compilar os binários CLI
 cargo build
+
+# Instalar o CLI Tauri e rodar a interface desktop
+npm install
+npm run tauri dev
 
 # Rodar toda a suíte (rede incluída)
 cargo test
@@ -105,7 +109,7 @@ Regras que não devem ser quebradas:
 
 - TURN, reconexão automática e consenso contra partições: ainda não implementados.
 - Seleção de dispositivo de áudio: o código usa sempre o dispositivo padrão do sistema.
-- Interface gráfica/Tauri: ainda não faz parte deste repositório.
+- A interface desktop é básica: não tem seleção de dispositivo, chat, histórico nem indicadores de qualidade.
 - Chat de texto e cifragem E2E adicional: fora do MVP.
 
 ## Manutenção

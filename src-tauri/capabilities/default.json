@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Permissões da janela principal do Hydrargyum",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

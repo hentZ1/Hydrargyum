@@ -1,10 +1,12 @@
 # Operação, ajustes e solução de problemas
 
 Este é o guia prático para compilar, testar e operar o Hydrargyum. O projeto tem
-dois binários:
+dois binários e uma interface desktop:
 
 - `hydrargyum`: cliente de chamada P2P em malha completa (2 a 8 participantes);
-- `rendezvous`: servidor WebSocket mínimo de sinalização.
+- `rendezvous`: servidor WebSocket mínimo de sinalização;
+- app Tauri em `src-tauri`, com frontend estático em `ui`: interface para entrar
+  na chamada, iniciar um Rendezvous local e acompanhar o status/participantes.
 
 O áudio continua sendo capturado, codificado, decodificado e reproduzido pelos
 módulos locais. A rede só transporta pacotes Opus entre os peers; o servidor
@@ -14,9 +16,14 @@ Rendezvous nunca vê mídia. Para a visão de arquitetura, veja
 ## Pré-requisitos
 
 - Rust com edition 2024 (toolchain recente).
+- Node.js/npm para o CLI do Tauri (o frontend é HTML/CSS/JS estático, sem
+  bundler).
 - Linux, macOS ou Windows com áudio funcional para chamadas com som.
 - No Linux, o `cpal` usa o host padrão disponível (por exemplo, PipeWire/ALSA). O
   dispositivo padrão precisa suportar 48 kHz mono.
+- Para a interface Tauri no Linux, as dependências de sistema do Tauri v2
+  (WebKitGTK 4.1, GTK3 e librsvg; no Arch, por exemplo, `webkit2gtk-4.1`,
+  `gtk3` e `librsvg`). Consulte a documentação do Tauri para a sua distro.
 - Para chamadas entre máquinas: conectividade TCP até a porta do Rendezvous e UDP
   entre os peers. STUN é usado por padrão; redes simétricas exigem TURN, que
   ainda não está configurado.
@@ -36,9 +43,11 @@ Dependências principais (veja `Cargo.toml`):
 | `tokio-tungstenite` | 0.30.0 | WebSocket do Rendezvous |
 | `serde` / `serde_json` | 1.0 | Protocolo de sinalização e controle |
 | `clap` | 4.6 | CLI dos dois binários |
-| `env_logger` | 0.11 | Logging dos binários |
+| `env_logger` | 0.11 | Logging dos binários e da interface |
 | `thiserror` / `anyhow` | 2.0 / 1.0 | Erros tipados e contexto da CLI |
 | `uuid` | 1.26 | `PeerId` |
+| `tauri` / `tauri-build` | 2.12 / 2.7 | App desktop e build script |
+| `@tauri-apps/cli` | 2.x | CLI de desenvolvimento/build do Tauri |
 
 ## Compilar e testar
 
@@ -53,6 +62,23 @@ cargo clippy --all-targets -- -D warnings
 
 - `target/debug/hydrargyum`;
 - `target/debug/rendezvous`.
+
+Para a interface desktop, o CLI do Tauri fica em `node_modules`:
+
+```bash
+npm install
+npm run tauri dev       # desenvolvimento
+npm run tauri build     # binário e pacotes de distribuição
+```
+
+O app Tauri é um pacote Cargo separado em `src-tauri`; ele usa a biblioteca do
+projeto por path e grava artefatos em `src-tauri/target`. Para verificar apenas a
+compilação da interface:
+
+```bash
+cargo check --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
 
 O `cargo test` padrão roda 35 testes ativos e ignora 1 teste de hardware:
 
@@ -122,6 +148,34 @@ cargo run --bin hydrargyum -- --no-audio --loopback --name Headless
 |---|---|---|
 | `--bind` | `127.0.0.1:9000` | Endereço TCP do WebSocket |
 
+### Interface desktop (Tauri)
+
+```bash
+npm install
+npm run tauri dev
+```
+
+Na janela:
+
+1. Clique em **Iniciar servidor local** para abrir um Rendezvous em
+   `0.0.0.0:9000`, ou informe a URL de um servidor já existente.
+2. Preencha a sala e o nome. Para testar sem placa de som, desmarque
+   **Usar microfone e alto-falante**.
+3. Use **Modo loopback** apenas quando todos os participantes estiverem na mesma
+   máquina. Em rede, deixe desmarcado para usar STUN.
+4. Clique em **Entrar na chamada**. O painel mostra estado, peer local,
+   participante, host, total de participantes, links conectados e áudio.
+5. **Sair** encerra a sessão; se você for o host, a transferência para o membro
+   vivo mais antigo é feita antes de fechar.
+
+Para duas pessoas na mesma rede, uma inicia o servidor local e a outra usa
+`ws://IP-DA-MÁQUINA:9000` no campo de servidor. As duas precisam estar na mesma
+sala. O servidor local não tem autenticação; use-o apenas em rede confiável.
+
+O app usa `CallSession` e `SessionStatus` da biblioteca. O frontend fica em `ui`
+(HTML/CSS/JS estático) e a ponte Rust em `src-tauri/src/lib.rs`; o núcleo de
+áudio não foi alterado.
+
 ### Chamada na rede local
 
 No servidor ou em uma máquina da rede:
@@ -156,8 +210,10 @@ Com `RUST_LOG=hydrargyum=debug`, os logs mostram:
   (`assumindo como host no epoch ...`);
 - rejeição do nono participante (`sala cheia`).
 
-Nos testes e em uma UI, `CallSession::status_receiver()` expõe `SessionStatus`
-com `roster`, `host_id`, `participant_id`, `connected_peers` e `admitted`.
+Nos testes e na interface, `CallSession::status_receiver()` expõe `SessionStatus`
+com `roster`, `host_id`, `participant_id`, `connected_peers`, `admitted` e
+`audio_enabled`. A interface Tauri escuta as mudanças e atualiza o painel sem
+consultar o loop da sessão.
 
 ## Testes de integração de rede
 
@@ -375,6 +431,35 @@ handle.leave(participant_id);
 A sala já tem 8 participantes, incluindo o host. O nono é recusado por regra de
 capacidade. Não há fila de espera.
 
+### A janela Tauri não abre ou fica em branco
+
+- Rode `npm install` antes de `npm run tauri dev`.
+- Confira as dependências de sistema do Tauri v2 para a sua distro (WebKitGTK
+  4.1, GTK3 e librsvg no Linux).
+- Em servidor sem GPU/compositor, WebKit pode precisar de renderização por
+  software. Em ambiente de teste, use
+  `WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1`.
+- Veja o terminal do `npm run tauri dev`: erros de build ou de WebKit aparecem
+  ali, não no painel da interface.
+
+### O botão “Iniciar servidor local” falha
+
+A porta 9000 pode já estar em uso. Encerre o processo antigo ou inicie o
+Rendezvous pela CLI em outra porta e informe a URL no campo de servidor:
+
+```bash
+cargo run --bin rendezvous -- --bind 0.0.0.0:9001
+```
+
+### A interface não captura áudio
+
+- O checkbox **Usar microfone e alto-falante** está marcado?
+- O sistema concedeu permissão de microfone ao app? Em Flatpak/Snap, verifique
+  também as permissões do sandbox.
+- O dispositivo padrão suporta 48 kHz mono? Veja a seção
+  `NoInputDevice` / `NoOutputDevice`.
+- Para testar a rede sem áudio, desmarque o checkbox.
+
 ### Não sai áudio local
 
 1. O cliente foi iniciado sem `--no-audio`?
@@ -469,11 +554,14 @@ cargo test --test hardware_tests -- --ignored --nocapture
 
 ## Logging
 
-Os dois binários inicializam `env_logger` com nível padrão `info`. Para depurar:
+Os dois binários e o app Tauri inicializam `env_logger` com nível padrão `info`.
+No app Tauri, os logs detalhados aparecem no terminal do `npm run tauri dev`; o
+painel **Registro** mostra os eventos de alto nível da interface. Para depurar:
 
 ```bash
 RUST_LOG=hydrargyum=debug cargo run --bin hydrargyum -- --loopback --name Alice
 RUST_LOG=hydrargyum::signaling=trace cargo run --bin rendezvous
+RUST_LOG=hydrargyum=debug npm run tauri dev
 ```
 
 O runtime usa `log`; não há `println!` nos caminhos de rede. Os callbacks de
@@ -500,9 +588,13 @@ Antes de considerar a chamada pronta:
 - [ ] `cargo test` passa (35 ativos + 1 ignorado).
 - [ ] `cargo fmt --check` passa.
 - [ ] `cargo clippy --all-targets -- -D warnings` passa.
+- [ ] `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` passa.
+- [ ] `npm run tauri dev` abre a janela e o botão de servidor local funciona.
 - [ ] `cargo test --test hardware_tests -- --ignored --nocapture` passa com
       microfone, se você for testar som local.
 - [ ] Dois clientes com áudio se ouvem.
+- [ ] A interface Tauri mostra os dois participantes e o link conectado quando
+      um segundo cliente entra.
 - [ ] Um terceiro cliente entra e todos se ouvem.
 - [ ] O nono cliente é recusado com `RoomFull`.
 - [ ] Matar o host faz a eleição em menos de ~4 s e o áudio dos demais continua.
@@ -515,7 +607,8 @@ Antes de considerar a chamada pronta:
 - Não há reconexão automática após queda de rede ou do Rendezvous.
 - Split-brain temporário é possível em partições; o maior `epoch` converge
   quando a rede se cura.
-- Não há chat, histórico, interface gráfica nem seleção de dispositivo.
+- A interface desktop é básica: não tem chat, histórico, seleção de dispositivo
+  nem indicadores de qualidade.
 - A cifragem é a do DTLS/SRTP do WebRTC; não há camada E2E adicional.
 - O upload cresce aproximadamente `n-1` vezes por peer; para salas maiores seria
   necessário um SFU ou simulcast, o que está fora do MVP.

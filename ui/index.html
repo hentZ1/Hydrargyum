@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>Hydrargyum</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="app">
+      <header class="hero">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">Hg</div>
+          <div>
+            <h1>Hydrargyum</h1>
+            <p class="tagline">Chamada de voz P2P em malha completa</p>
+          </div>
+        </div>
+        <span id="status-badge" class="badge disconnected">Desconectado</span>
+      </header>
+
+      <div id="tauri-warning" class="alert hidden" role="alert">
+        Esta interface precisa ser aberta pelo aplicativo Tauri para acessar o
+        microfone, a rede e a sessão de chamada.
+      </div>
+
+      <section class="card" aria-labelledby="join-title">
+        <div class="section-head">
+          <div>
+            <h2 id="join-title">Entrar na chamada</h2>
+            <p class="muted">2 a 8 participantes, conexão direta entre todos.</p>
+          </div>
+          <button id="start-server" type="button" class="button ghost">
+            Iniciar servidor local
+          </button>
+        </div>
+
+        <form id="join-form" class="join-form">
+          <label class="field field-wide">
+            <span>Servidor Rendezvous</span>
+            <input
+              id="server"
+              name="server"
+              type="text"
+              value="ws://127.0.0.1:9000"
+              spellcheck="false"
+              autocomplete="off"
+              required
+            />
+          </label>
+          <label class="field">
+            <span>Sala</span>
+            <input
+              id="room"
+              name="room"
+              type="text"
+              value="geral"
+              autocomplete="off"
+            />
+          </label>
+          <label class="field">
+            <span>Seu nome</span>
+            <input
+              id="name"
+              name="name"
+              type="text"
+              value="Convidado"
+              autocomplete="off"
+            />
+          </label>
+          <div class="options field-wide">
+            <label class="checkbox">
+              <input id="audio" name="audio" type="checkbox" checked />
+              <span>Usar microfone e alto-falante</span>
+            </label>
+            <label class="checkbox">
+              <input id="loopback" name="loopback" type="checkbox" />
+              <span>Modo loopback (sem STUN)</span>
+            </label>
+          </div>
+          <div class="actions field-wide">
+            <button id="join" type="submit" class="button primary">
+              Entrar na chamada
+            </button>
+            <button id="leave" type="button" class="button danger" disabled>
+              Sair
+            </button>
+          </div>
+        </form>
+        <p class="hint">
+          Para testar na mesma rede, uma pessoa inicia o servidor local e a outra
+          usa <code>ws://IP-DA-MÁQUINA:9000</code>. Use loopback apenas quando
+          todos os participantes estiverem na mesma máquina.
+        </p>
+      </section>
+
+      <section class="card" aria-labelledby="status-title">
+        <div class="section-head">
+          <h2 id="status-title">Status</h2>
+        </div>
+        <div class="status-grid">
+          <div class="stat">
+            <span class="stat-label">Estado</span>
+            <strong id="stat-state">Desconectado</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Peer local</span>
+            <strong id="stat-peer">—</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Participante</span>
+            <strong id="stat-participant">—</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Host</span>
+            <strong id="stat-host">—</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Participantes</span>
+            <strong id="stat-members">0</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Links conectados</span>
+            <strong id="stat-connected">0</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Áudio</span>
+            <strong id="stat-audio">—</strong>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="participants-title">
+        <div class="section-head">
+          <h2 id="participants-title">Participantes</h2>
+        </div>
+        <div id="participants" class="participants">
+          <p class="empty">Entre em uma chamada para ver os participantes.</p>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="log-title">
+        <div class="section-head">
+          <h2 id="log-title">Registro</h2>
+          <button id="clear-log" type="button" class="button ghost small">
+            Limpar
+          </button>
+        </div>
+        <div id="log" class="log" role="log" aria-live="polite"></div>
+      </section>
+
+      <footer class="footer">
+        <span>Hydrargyum 0.2.0</span>
+        <span>WebRTC P2P · Opus · 2–8 participantes</span>
+      </footer>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

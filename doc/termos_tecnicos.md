@@ -180,7 +180,9 @@ Crate Rust usada para o ring buffer. O projeto usa `HeapRb<f32>` e as metades co
 Crate usada para definir erros tipados com `#[derive(Error)]`.
 
 **log**
-Crate de logging. O projeto emite `log::warn!` no jitter buffer, mas não inicializa logger; sem um logger no binário, os avisos são descartados.
+Crate de logging. A biblioteca emite logs; os binários e o app Tauri inicializam `env_logger`. Sem um logger, os avisos são descartados.
 
 **Tauri**
-Framework de desktop planejado para o app. Ainda não faz parte deste repositório.
+Framework usado pela interface desktop em `src-tauri`, com frontend estático em
+`ui`. Os comandos Rust controlam `CallSession` e o servidor local opcional; o
+pipeline de áudio não é alterado.

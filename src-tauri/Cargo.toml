@@ -1,0 +1,30 @@
+[package]
+name = "hydrargyum-desktop"
+version = "0.2.0"
+description = "Interface desktop do Hydrargyum"
+edition = "2024"
+
+[lib]
+name = "hydrargyum_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+env_logger = "0.11"
+hydrargyum = { path = ".." }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["macros", "sync", "time"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

@@ -39,6 +39,31 @@ cargo test --test neteq_tests -- --nocapture
 cargo test --test network_tests -- --nocapture
 ```
 
+## Interface Tauri
+
+A interface desktop não tem teste automatizado; a lógica de rede continua coberta
+pelos testes da biblioteca. Para verificar a ponte Tauri:
+
+```bash
+npm install
+cargo check --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+npm run tauri dev
+```
+
+Roteiro manual validado:
+
+1. Abra a interface e clique em **Iniciar servidor local**.
+2. Desmarque o áudio, marque **Modo loopback** e entre na sala.
+3. Inicie um segundo cliente pela CLI:
+   `cargo run --bin hydrargyum -- --no-audio --loopback --name Bob`.
+4. Confirme que o painel mostra 2 participantes, 1 link conectado e o host.
+5. Clique em **Sair** e confirme que o status volta para **Desconectado** e que
+   o host é transferido para Bob.
+
+O teste foi executado em Xvfb, sem placa de som. A chamada com áudio real continua
+sendo o teste de hardware descrito abaixo.
+
 ## `codec_tests.rs`
 
 ### `encoder_discards_warmup_and_emits_one_packet_per_frame`
