@@ -2,7 +2,7 @@
 
 Este diretório documenta o Hydrargyum: o caminho local de áudio (captura, ring buffers, encoder Opus, recepção com NetEq e reprodução) e a camada de rede P2P (Rendezvous, malha WebRTC, roster e failover de host). O objetivo é servir como guia de leitura do código e de operação do projeto.
 
-> **Estado atual:** o MVP de rede está implementado: malha completa de 2 a 8 participantes, sinalização WebSocket, tracks Opus, heartbeat, eleição determinística de host, binários de cliente/servidor e uma interface desktop básica em Tauri (`src-tauri` + `ui`). Veja [Arquitetura](arquitetura.md) e [Operação](operacao.md).
+> **Estado atual:** o MVP de rede está implementado: malha completa de 2 a 8 participantes, sinalização `wss://`, tracks Opus, heartbeat, eleição determinística de host, binários de cliente/servidor e uma interface desktop básica em Tauri (`src-tauri` + `ui`). Veja [Arquitetura](arquitetura.md) e [Operação](operacao.md).
 
 ## Índice
 
@@ -38,7 +38,7 @@ cargo test --test hardware_tests -- --ignored --nocapture
 
 O teste de hardware é interativo: ele pede silêncio e depois voz. Ele não roda no CI.
 
-Para uma chamada local rápida, veja [Operação](operacao.md#executando-uma-chamada).
+Para publicar o Rendezvous e entrar em uma chamada, veja [Operação](operacao.md#executando-uma-chamada) e [Implantação de referência](../deploy/README.md).
 
 ## Visão geral em uma tela
 
@@ -69,8 +69,8 @@ Rede (malha completa):
   encoder Opus
     -> MeshTransport::broadcast_audio
     -> uma TrackLocalStaticSample por peer
-    -> RTP/SRTP direto
-  Rendezvous (WebSocket)
+    -> RTP/SRTP direto ou via relay TURN
+  Rendezvous (WebSocket sobre TLS, wss://)
     -> apenas admissão, roster, SDP e ICE
 ```
 
@@ -92,7 +92,7 @@ Regras que não devem ser quebradas:
 - Callbacks de dados do `cpal` não alocam, não travam mutex, não fazem I/O e não usam `println!`.
 - O ring buffer tem tamanho fixo; não redimensionar durante a operação.
 - O caminho de recepção é exclusivamente NetEq; não existe mais um `AudioDecoder` separado.
-- A mídia é sempre P2P; o host coordena admissão/roster e nunca encaminha áudio.
+- A mídia é P2P ou relayada por TURN; o host coordena admissão/roster e nunca encaminha áudio.
 - O Rendezvous só transporta sinalização; nenhum payload Opus passa por ele.
 - Constantes de tempo são derivadas da taxa, não números soltos.
 
@@ -104,10 +104,11 @@ Regras que não devem ser quebradas:
 4. `jitter_buffer` — entenda como os pacotes recebidos viram áudio reproduzível.
 5. `testes` — veja o que já é garantido e como rodar cada verificação.
 6. `operacao` — use os exemplos de execução, ajuste e diagnóstico.
+7. `../deploy/README.md` — publique `wss://` e TURN para chamadas pela internet.
 
 ## O que este guia não cobre
 
-- TURN, reconexão automática e consenso contra partições: ainda não implementados.
+- TURN REST API/credenciais temporárias, reconexão automática e consenso contra partições: ainda não implementados.
 - Seleção de dispositivo de áudio: o código usa sempre o dispositivo padrão do sistema.
 - A interface desktop é básica: não tem seleção de dispositivo, chat, histórico nem indicadores de qualidade.
 - Chat de texto e cifragem E2E adicional: fora do MVP.

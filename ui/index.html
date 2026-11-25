@@ -29,11 +29,8 @@
         <div class="section-head">
           <div>
             <h2 id="join-title">Entrar na chamada</h2>
-            <p class="muted">2 a 8 participantes, conexão direta entre todos.</p>
+            <p class="muted">2 a 8 participantes, conexão entre todos.</p>
           </div>
-          <button id="start-server" type="button" class="button ghost">
-            Iniciar servidor local
-          </button>
         </div>
 
         <form id="join-form" class="join-form">
@@ -43,7 +40,7 @@
               id="server"
               name="server"
               type="text"
-              value="ws://127.0.0.1:9000"
+              placeholder="wss://rendezvous.exemplo.com"
               spellcheck="false"
               autocomplete="off"
               required
@@ -74,11 +71,46 @@
               <input id="audio" name="audio" type="checkbox" checked />
               <span>Usar microfone e alto-falante</span>
             </label>
-            <label class="checkbox">
-              <input id="loopback" name="loopback" type="checkbox" />
-              <span>Modo loopback (sem STUN)</span>
-            </label>
           </div>
+          <details class="advanced field-wide">
+            <summary>Configuração TURN (opcional)</summary>
+            <p class="hint compact">
+              Necessário quando o NAT/firewall impede a conexão direta. Use
+              <code>turn:servidor:3478?transport=udp</code> ou
+              <code>turns:servidor:5349?transport=tcp</code>.
+            </p>
+            <div class="turn-grid">
+              <label class="field field-wide">
+                <span>URL do TURN</span>
+                <input
+                  id="turn-url"
+                  name="turnUrl"
+                  type="text"
+                  placeholder="turn:turn.exemplo.com:3478?transport=udp"
+                  spellcheck="false"
+                  autocomplete="off"
+                />
+              </label>
+              <label class="field">
+                <span>Usuário TURN</span>
+                <input
+                  id="turn-username"
+                  name="turnUsername"
+                  type="text"
+                  autocomplete="off"
+                />
+              </label>
+              <label class="field">
+                <span>Senha TURN</span>
+                <input
+                  id="turn-password"
+                  name="turnPassword"
+                  type="password"
+                  autocomplete="new-password"
+                />
+              </label>
+            </div>
+          </details>
           <div class="actions field-wide">
             <button id="join" type="submit" class="button primary">
               Entrar na chamada
@@ -89,9 +121,9 @@
           </div>
         </form>
         <p class="hint">
-          Para testar na mesma rede, uma pessoa inicia o servidor local e a outra
-          usa <code>ws://IP-DA-MÁQUINA:9000</code>. Use loopback apenas quando
-          todos os participantes estiverem na mesma máquina.
+          Informe um Rendezvous publicado com TLS (<code>wss://</code>). Se o
+          NAT ou o firewall impedir a conexão direta, configure o TURN acima.
+          Chamadas locais em <code>ws://</code> não são permitidas.
         </p>
       </section>
 

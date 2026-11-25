@@ -167,6 +167,10 @@ h2 {
   line-height: 1.5;
 }
 
+.hint.compact {
+  margin: 0 0 12px;
+}
+
 code {
   padding: 2px 5px;
   border: 1px solid var(--border);
@@ -200,7 +204,8 @@ code {
   text-transform: uppercase;
 }
 
-input[type="text"] {
+input[type="text"],
+input[type="password"] {
   width: 100%;
   padding: 11px 12px;
   border: 1px solid var(--border);
@@ -214,16 +219,19 @@ input[type="text"] {
     opacity 140ms ease;
 }
 
-input[type="text"]::placeholder {
+input[type="text"]::placeholder,
+input[type="password"]::placeholder {
   color: #60708d;
 }
 
-input[type="text"]:focus {
+input[type="text"]:focus,
+input[type="password"]:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(45, 212, 191, 0.13);
 }
 
-input[type="text"]:disabled {
+input[type="text"]:disabled,
+input[type="password"]:disabled {
   opacity: 0.55;
 }
 
@@ -259,6 +267,43 @@ input[type="text"]:disabled {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
+}
+
+.advanced {
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(4, 8, 16, 0.28);
+}
+
+.advanced[open] {
+  padding-bottom: 14px;
+}
+
+.advanced summary {
+  padding: 11px 0;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.advanced summary:hover {
+  color: var(--text);
+}
+
+.advanced.disabled {
+  opacity: 0.55;
+}
+
+.advanced.disabled summary {
+  cursor: not-allowed;
+}
+
+.turn-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
 }
 
 .button {
@@ -502,7 +547,8 @@ input[type="text"]:disabled {
     flex-direction: column;
   }
 
-  .join-form {
+  .join-form,
+  .turn-grid {
     grid-template-columns: 1fr;
   }
 

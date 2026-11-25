@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -6,24 +5,24 @@ use std::time::Duration;
 use hydrargyum::modules::call_session::{
     CallSession, SessionConfig, SessionStatus, ShutdownHandle,
 };
-use hydrargyum::modules::signaling::RendezvousServer;
 use hydrargyum::modules::webrtc_transport::TransportConfig;
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 use tokio::sync::watch;
 
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_LOCAL_SERVER_PORT: u16 = 9000;
 
 /// Configuração enviada pela tela de entrada.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JoinRequest {
     server: String,
     room: String,
     name: String,
     audio: bool,
-    loopback: bool,
+    turn_url: Option<String>,
+    turn_username: Option<String>,
+    turn_password: Option<String>,
 }
 
 /// Evento emitido quando o loop da sessão termina, com ou sem erro.
@@ -50,8 +49,6 @@ impl ActiveCall {
 struct AppState {
     call: Mutex<Option<ActiveCall>>,
     join_lock: tokio::sync::Mutex<()>,
-    server_lock: tokio::sync::Mutex<()>,
-    local_server: Mutex<Option<SocketAddr>>,
 }
 
 /// Entra em uma sala e deixa a sessão rodando em segundo plano.
@@ -81,6 +78,10 @@ async fn join_call(
     if server.is_empty() {
         return Err("informe a URL do servidor Rendezvous".to_owned());
     }
+    let server_lower = server.to_ascii_lowercase();
+    if !server_lower.starts_with("wss://") {
+        return Err("a URL do Rendezvous deve começar com wss://".to_owned());
+    }
 
     let room = if request.room.trim().is_empty() {
         "geral".to_owned()
@@ -93,11 +94,33 @@ async fn join_call(
         request.name.trim().to_owned()
     };
 
-    let transport = if request.loopback {
-        TransportConfig::loopback()
-    } else {
-        TransportConfig::default()
-    };
+    let mut transport = TransportConfig::default();
+
+    let turn_url = request
+        .turn_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let turn_username = request
+        .turn_username
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let turn_password = request
+        .turn_password
+        .as_deref()
+        .filter(|value| !value.is_empty());
+
+    match (turn_url, turn_username, turn_password) {
+        (Some(url), Some(username), Some(password)) => {
+            transport = transport
+                .with_turn(url.to_owned(), username.to_owned(), password.to_owned())
+                .map_err(|error| error.to_string())?;
+        }
+        (None, None, None) => {}
+        _ => return Err("informe URL, usuário e senha do TURN".to_owned()),
+    }
+
     let config = SessionConfig {
         rendezvous_url: server.to_owned(),
         room,
@@ -220,42 +243,6 @@ async fn get_status(state: State<'_, AppState>) -> Result<Option<SessionStatus>,
     Ok(None)
 }
 
-/// Inicia um Rendezvous local em `0.0.0.0` e devolve a URL de loopback.
-#[tauri::command]
-async fn start_local_server(
-    state: State<'_, AppState>,
-    port: Option<u16>,
-) -> Result<String, String> {
-    let _server_guard = state.server_lock.lock().await;
-
-    let existing = {
-        let guard = state
-            .local_server
-            .lock()
-            .map_err(|_| "estado do servidor indisponível".to_owned())?;
-        *guard
-    };
-    if let Some(addr) = existing {
-        return Ok(format!("ws://127.0.0.1:{}", addr.port()));
-    }
-
-    let port = port.unwrap_or(DEFAULT_LOCAL_SERVER_PORT);
-    let (_server, addr) = RendezvousServer::bind(("0.0.0.0", port))
-        .await
-        .map_err(|error| format!("não foi possível iniciar o servidor local: {error}"))?;
-
-    {
-        let mut guard = state
-            .local_server
-            .lock()
-            .map_err(|_| "estado do servidor indisponível".to_owned())?;
-        *guard = Some(addr);
-    }
-
-    log::info!("Rendezvous local ouvindo em 0.0.0.0:{}", addr.port());
-    Ok(format!("ws://127.0.0.1:{}", addr.port()))
-}
-
 struct FinishGuard(Arc<AtomicBool>);
 
 impl Drop for FinishGuard {
@@ -271,12 +258,7 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![
-            join_call,
-            leave_call,
-            get_status,
-            start_local_server
-        ])
+        .invoke_handler(tauri::generate_handler![join_call, leave_call, get_status])
         .build(tauri::generate_context!())
         .expect("erro ao criar a aplicação Tauri");
 

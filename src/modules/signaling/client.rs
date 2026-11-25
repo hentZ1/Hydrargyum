@@ -46,6 +46,31 @@ impl SignalingClient {
         peer_id: PeerId,
         display_name: &str,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SignalingEvent>), SignalingError> {
+        Self::connect_with_policy(url, room, peer_id, display_name, false).await
+    }
+
+    /// Bypass restrito aos testes de integração que usam um Rendezvous local.
+    ///
+    /// A aplicação e a CLI nunca chamam esta função: elas exigem `wss://`.
+    #[doc(hidden)]
+    pub async fn connect_insecure(
+        url: &str,
+        room: &str,
+        peer_id: PeerId,
+        display_name: &str,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<SignalingEvent>), SignalingError> {
+        Self::connect_with_policy(url, room, peer_id, display_name, true).await
+    }
+
+    async fn connect_with_policy(
+        url: &str,
+        room: &str,
+        peer_id: PeerId,
+        display_name: &str,
+        allow_insecure: bool,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<SignalingEvent>), SignalingError> {
+        let url = url.trim();
+        validate_rendezvous_url(url, allow_insecure)?;
         let (socket, _) = connect_async(url).await?;
         let (mut sink, mut stream) = socket.split();
 
@@ -202,6 +227,33 @@ pub async fn wait_registered(
     Err(SignalingError::Timeout)
 }
 
+fn validate_rendezvous_url(url: &str, allow_insecure: bool) -> Result<(), SignalingError> {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("wss://") {
+        return Ok(());
+    }
+    if allow_insecure && lower.starts_with("ws://") {
+        return Ok(());
+    }
+
+    Err(SignalingError::InvalidUrl(
+        "use wss://; conexões ws:// são aceitas apenas em testes internos".to_owned(),
+    ))
+}
+
 // Mantém o tipo público do WebSocket nomeável em logs e testes, sem expor
 // detalhes do tungstenite no restante da aplicação.
 pub type SignalingSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+#[cfg(test)]
+mod tests {
+    use super::validate_rendezvous_url;
+
+    #[test]
+    fn exige_wss_sem_bypass_de_teste() {
+        assert!(validate_rendezvous_url("wss://rendezvous.example.com", false).is_ok());
+        assert!(validate_rendezvous_url("ws://127.0.0.1:9000", false).is_err());
+        assert!(validate_rendezvous_url("http://rendezvous.example.com", false).is_err());
+        assert!(validate_rendezvous_url("ws://127.0.0.1:9000", true).is_ok());
+    }
+}

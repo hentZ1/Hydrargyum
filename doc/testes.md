@@ -6,7 +6,7 @@ A suíte é dividida entre testes de lógica pura, testes de integração de red
 
 | Arquivo | Testes | Precisa de hardware? | O que cobre |
 |---|---:|---|---|
-| testes unitários em `src/` | 19 | Não | Roster, admissão, eleição, protocolo e constantes |
+| testes unitários em `src/` | 24 | Não | Roster, admissão, eleição, protocolo, constantes, configuração TURN e exigência de `wss://` |
 | `tests/codec_tests.rs` | 3 | Não | Warmup, frames completos e resto entre chamadas do `AudioEncoder` |
 | `tests/neteq_tests.rs` | 1 | Não | Decodificação real de Opus + NetEq com senoide de 1 kHz |
 | `tests/receiver_tests.rs` | 1 | Não | Criação e parada do `AudioReceiver` com ring real |
@@ -15,7 +15,12 @@ A suíte é dividida entre testes de lógica pura, testes de integração de red
 | `tests/mesh_media_tests.rs` | 1 | Não | Pacote Opus atravessa uma `TrackLocalStaticSample` direta |
 | `tests/hardware_tests.rs` | 1 (`ignored`) | Sim | Captura do microfone, contagem de amostras e resposta à voz |
 
-Total padrão do `cargo test`: **35 testes ativos** + 1 ignorado.
+Total padrão do `cargo test`: **40 testes ativos** + 1 ignorado.
+
+Os quatro testes de `webrtc_transport::config` cobrem TURN válido, rejeição de
+credenciais vazias, `turns:` e a redaction de credenciais no `Debug`. O teste de
+`signaling::client` garante que `wss://` é aceito e que `ws://` só passa pelo
+bypass interno usado nos testes de integração.
 
 ## Comandos
 
@@ -51,18 +56,22 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 npm run tauri dev
 ```
 
-Roteiro manual validado:
+A interface não inicia servidor local e não aceita `ws://`. Para testá-la, é
+preciso um Rendezvous publicado em `wss://` (veja
+[Implantação de referência](../deploy/README.md)):
 
-1. Abra a interface e clique em **Iniciar servidor local**.
-2. Desmarque o áudio, marque **Modo loopback** e entre na sala.
-3. Inicie um segundo cliente pela CLI:
-   `cargo run --bin hydrargyum -- --no-audio --loopback --name Bob`.
+1. Abra a interface e informe a URL `wss://`.
+2. Desmarque o áudio e entre na sala.
+3. Inicie um segundo cliente pela CLI com a mesma URL:
+   `cargo run --bin hydrargyum -- --server wss://... --room teste --name Bob --no-audio`.
 4. Confirme que o painel mostra 2 participantes, 1 link conectado e o host.
 5. Clique em **Sair** e confirme que o status volta para **Desconectado** e que
    o host é transferido para Bob.
 
-O teste foi executado em Xvfb, sem placa de som. A chamada com áudio real continua
-sendo o teste de hardware descrito abaixo.
+A chamada com áudio real continua sendo o teste de hardware descrito abaixo. O
+handshake `wss://` foi verificado contra um servidor público com CA válida; a
+chamada com TURN depende de um servidor coturn acessível e deve ser testada na
+rede de destino.
 
 ## `codec_tests.rs`
 
@@ -147,7 +156,9 @@ Esses testes garantem que underrun não deixa lixo antigo no buffer de saída.
 ## `network_tests.rs`
 
 Sobe um `RendezvousServer` em memória e sessões com `enable_audio = false`. O
-transporte WebRTC usa candidatos locais, sem STUN. Os seis testes cobrem:
+Rendezvous efêmero fala `ws://` no loopback e as sessões usam o bypass interno
+`allow_insecure_transport`; a aplicação não expõe esse caminho. O transporte
+WebRTC usa candidatos locais, sem STUN. Os seis testes cobrem:
 
 1. **`dois_peers_estabelecem_malha_e_desconectam_graciosamente`** — dois peers
    chegam a uma conexão direta cada; `Ctrl-C` remove o roster corretamente.

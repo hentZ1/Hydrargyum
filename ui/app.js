@@ -9,10 +9,11 @@ const el = {
   room: document.querySelector("#room"),
   name: document.querySelector("#name"),
   audio: document.querySelector("#audio"),
-  loopback: document.querySelector("#loopback"),
+  turnUrl: document.querySelector("#turn-url"),
+  turnUsername: document.querySelector("#turn-username"),
+  turnPassword: document.querySelector("#turn-password"),
   join: document.querySelector("#join"),
   leave: document.querySelector("#leave"),
-  startServer: document.querySelector("#start-server"),
   clearLog: document.querySelector("#clear-log"),
   badge: document.querySelector("#status-badge"),
   warning: document.querySelector("#tauri-warning"),
@@ -30,7 +31,6 @@ const el = {
 let currentStatus = null;
 let joining = false;
 let leaving = false;
-let localServerStarted = false;
 let statusEventDuringJoin = false;
 let sessionEndedDuringJoin = false;
 
@@ -145,14 +145,22 @@ function renderParticipants(status) {
   }
 }
 
+function updateTurnFields() {
+  const disabled = Boolean(currentStatus) || joining;
+  for (const field of [el.turnUrl, el.turnUsername, el.turnPassword]) {
+    field.disabled = disabled;
+  }
+  el.turnUrl.closest("details")?.classList.toggle("disabled", disabled);
+}
+
 function setActive(active) {
   document.body.classList.toggle("in-call", active);
-  for (const field of [el.server, el.room, el.name, el.audio, el.loopback]) {
+  for (const field of [el.server, el.room, el.name, el.audio]) {
     field.disabled = active || joining;
   }
+  updateTurnFields();
   el.join.disabled = active || joining;
   el.leave.disabled = !active || joining || leaving;
-  el.startServer.disabled = active || joining || localServerStarted;
 }
 
 function renderStatus(status) {
@@ -207,7 +215,9 @@ async function joinCall(event) {
     room: el.room.value.trim() || "geral",
     name: el.name.value.trim() || "Convidado",
     audio: el.audio.checked,
-    loopback: el.loopback.checked,
+    turnUrl: el.turnUrl.value.trim() || null,
+    turnUsername: el.turnUsername.value.trim() || null,
+    turnPassword: el.turnPassword.value || null,
   };
 
   if (!request.server) {
@@ -216,6 +226,44 @@ async function joinCall(event) {
     log("Informe a URL do servidor Rendezvous.", "error");
     el.server.focus();
     return;
+  }
+
+  if (!/^wss:\/\//i.test(request.server)) {
+    setBadge("error", "URL inválida");
+    setState("URL inválida", "error");
+    log("A URL do Rendezvous deve começar com wss://.", "error");
+    el.server.focus();
+    return;
+  }
+
+  if (request.turnUrl) {
+    if (!/^turns?:/i.test(request.turnUrl)) {
+      setBadge("error", "TURN inválido");
+      setState("TURN inválido", "error");
+      log("A URL do TURN deve começar com turn: ou turns:.", "error");
+      el.turnUrl.closest("details").open = true;
+      el.turnUrl.focus();
+      return;
+    }
+    if (!request.turnUsername || !request.turnPassword) {
+      setBadge("error", "TURN incompleto");
+      setState("TURN incompleto", "error");
+      log("Informe usuário e senha do TURN ou deixe a URL vazia.", "error");
+      el.turnUrl.closest("details").open = true;
+      (request.turnUsername ? el.turnPassword : el.turnUsername).focus();
+      return;
+    }
+  } else if (request.turnUsername || request.turnPassword) {
+    setBadge("error", "TURN incompleto");
+    setState("TURN incompleto", "error");
+    log("Informe a URL do TURN ou limpe usuário e senha.", "error");
+    el.turnUrl.closest("details").open = true;
+    el.turnUrl.focus();
+    return;
+  }
+
+  if (request.turnUrl) {
+    log("TURN configurado para relay de mídia.");
   }
 
   joining = true;
@@ -278,26 +326,6 @@ async function leaveCall() {
   }
 }
 
-async function startLocalServer() {
-  if (!hasTauri || localServerStarted) return;
-
-  el.startServer.disabled = true;
-  el.startServer.textContent = "Iniciando...";
-
-  try {
-    const url = await invoke("start_local_server", { port: 9000 });
-    localServerStarted = true;
-    el.server.value = url;
-    el.startServer.textContent = "Servidor local ativo";
-    setActive(Boolean(currentStatus));
-    log(`Servidor local iniciado em ${url}.`, "ok");
-  } catch (error) {
-    el.startServer.textContent = "Iniciar servidor local";
-    setActive(Boolean(currentStatus));
-    log(`Falha ao iniciar servidor local: ${errorText(error)}`, "error");
-  }
-}
-
 async function setupEvents() {
   await listen("session-status", (event) => {
     if (leaving) return;
@@ -336,7 +364,9 @@ async function init() {
     el.warning.classList.remove("hidden");
     el.join.disabled = true;
     el.leave.disabled = true;
-    el.startServer.disabled = true;
+    for (const field of [el.turnUrl, el.turnUsername, el.turnPassword]) {
+      field.disabled = true;
+    }
     log("Abra esta interface pelo aplicativo Tauri para usar a chamada.", "error");
     return;
   }
@@ -360,12 +390,11 @@ async function init() {
     log(`Não foi possível consultar o status: ${errorText(error)}`, "error");
   }
 
-  log("Pronto. Inicie um servidor local ou informe um Rendezvous existente.", "info");
+  log("Pronto. Informe um Rendezvous wss:// para entrar na chamada.", "info");
 }
 
 el.form.addEventListener("submit", joinCall);
 el.leave.addEventListener("click", leaveCall);
-el.startServer.addEventListener("click", startLocalServer);
 el.clearLog.addEventListener("click", () => el.log.replaceChildren());
 
 init();

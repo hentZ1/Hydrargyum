@@ -133,10 +133,10 @@ Servidor que recebe fluxos de mídia e os repassa aos outros participantes sem m
 Participante que coordena admissão, capacidade, roster, heartbeat e sucessão. Não encaminha nem mixa áudio. O host é efêmero e pode mudar durante a chamada.
 
 **P2P (peer-to-peer)**
-Comunicação direta entre participantes. No Hydrargyum, o áudio trafega diretamente entre cada par de peers.
+Comunicação direta entre participantes. No Hydrargyum, o áudio trafega diretamente entre cada par de peers ou por um relay TURN quando o NAT impede a conexão direta.
 
 **Rendezvous**
-Servidor WebSocket mínimo que registra salas e encaminha envelopes de admissão, SDP e ICE. Não vê mídia e não decide quem é host.
+Servidor WebSocket mínimo que registra salas e encaminha envelopes de admissão, SDP e ICE. Não vê mídia e não decide quem é host. Pode ser publicado como `wss://` atrás de um proxy com TLS.
 
 **Roster**
 Lista replicada de membros da sala, com `peer_id`, `participant_id` e `join_timestamp`. A ordem canônica é `(join_timestamp, peer_id)`.
@@ -157,7 +157,13 @@ Cifragem ponta a ponta além do transporte. O MVP usa apenas DTLS/SRTP por link;
 Cifra autenticada que garante sigilo e integridade juntos (por exemplo, ChaCha20-Poly1305 ou AES-GCM). Ainda é uma decisão em aberto para uma futura camada E2E.
 
 **ICE / STUN**
-ICE descobre caminhos de rede; STUN informa o endereço público atrás de NAT. Ambos são usados no transporte. TURN ainda não está configurado.
+ICE descobre caminhos de rede; STUN informa o endereço público atrás de NAT. Ambos são usados no transporte. STUN é o padrão; TURN é configurado quando a conexão direta falha.
+
+**TURN**
+Servidor de relay usado quando NAT simétrico, CGNAT ou firewall impede a conexão direta. O Hydrargyum aceita `turn:` e `turns:` com credenciais configuradas na CLI ou na interface. O TURN retransmite a mídia, mas não participa do roster nem vê o estado da sala.
+
+**WSS**
+WebSocket sobre TLS. É o único transporte de sinalização aceito pelo cliente; na implantação de referência, o Rendezvous fica atrás de um proxy reverso com certificado de uma CA pública e fala WebSocket sem TLS apenas em `127.0.0.1`.
 
 **Offer/Answer**
 Troca de descrições SDP que inicia uma conexão WebRTC. No Hydrargyum, trafega pelo Rendezvous e é aplicada por `PeerLink`.
@@ -184,5 +190,5 @@ Crate de logging. A biblioteca emite logs; os binários e o app Tauri inicializa
 
 **Tauri**
 Framework usado pela interface desktop em `src-tauri`, com frontend estático em
-`ui`. Os comandos Rust controlam `CallSession` e o servidor local opcional; o
-pipeline de áudio não é alterado.
+`ui`. Os comandos Rust controlam `CallSession`; o pipeline de áudio não é
+alterado.

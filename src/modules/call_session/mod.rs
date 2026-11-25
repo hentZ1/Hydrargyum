@@ -44,18 +44,22 @@ pub struct SessionConfig {
     pub transport: TransportConfig,
     pub signaling_timeout: Duration,
     pub join_timeout: Duration,
+    /// Permite `ws://` apenas nos testes de integração com Rendezvous local.
+    #[doc(hidden)]
+    pub allow_insecure_transport: bool,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            rendezvous_url: "ws://127.0.0.1:9000".to_owned(),
+            rendezvous_url: String::new(),
             room: "geral".to_owned(),
             display_name: "Hydrargyum".to_owned(),
             enable_audio: true,
             transport: TransportConfig::default(),
             signaling_timeout: Duration::from_secs(5),
             join_timeout: Duration::from_secs(20),
+            allow_insecure_transport: false,
         }
     }
 }
@@ -151,13 +155,23 @@ impl CallSession {
     /// eventos.
     pub async fn connect(config: SessionConfig) -> Result<(Self, ShutdownHandle), SessionError> {
         let peer_id = PeerId::new();
-        let (signaling, mut signaling_rx) = SignalingClient::connect(
-            &config.rendezvous_url,
-            &config.room,
-            peer_id,
-            &config.display_name,
-        )
-        .await?;
+        let (signaling, mut signaling_rx) = if config.allow_insecure_transport {
+            SignalingClient::connect_insecure(
+                &config.rendezvous_url,
+                &config.room,
+                peer_id,
+                &config.display_name,
+            )
+            .await?
+        } else {
+            SignalingClient::connect(
+                &config.rendezvous_url,
+                &config.room,
+                peer_id,
+                &config.display_name,
+            )
+            .await?
+        };
 
         let existing = wait_registered(&mut signaling_rx, config.signaling_timeout).await?;
 

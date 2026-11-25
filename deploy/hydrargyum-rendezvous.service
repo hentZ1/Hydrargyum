@@ -1,0 +1,17 @@
+[Unit]
+Description=Hydrargyum Rendezvous
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hydrargyum
+Group=hydrargyum
+ExecStart=/usr/local/bin/hydrargyum-rendezvous --bind 127.0.0.1:9000
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

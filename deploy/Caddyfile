@@ -1,0 +1,5 @@
+# Substitua pelo seu domínio e mantenha o DNS apontando para este servidor.
+# O Caddy obtém e renova o certificado TLS automaticamente.
+rendezvous.example.com {
+	reverse_proxy 127.0.0.1:9000
+}

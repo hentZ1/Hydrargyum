@@ -43,6 +43,9 @@ fn test_config(server: &str, room: &str, name: &str) -> SessionConfig {
         transport,
         signaling_timeout: Duration::from_secs(3),
         join_timeout: Duration::from_secs(10),
+        // O Rendezvous efêmero dos testes fala ws:// em loopback. A aplicação,
+        // a CLI e os testes de URL continuam exigindo wss://.
+        allow_insecure_transport: true,
     }
 }
 

@@ -2,8 +2,8 @@
 
 Este documento descreve a chamada de voz P2P implementada no Hydrargyum: malha
 completa de 2 a 8 participantes, sinalização por um servidor Rendezvous e mídia
-Opus transportada diretamente entre os peers por WebRTC. O servidor de
-sinalização nunca recebe áudio.
+Opus transportada entre os peers por WebRTC, diretamente ou via relay TURN. O
+servidor de sinalização nunca recebe áudio.
 
 A especificação normativa do bloco de rede está em `CONTEXT_WEBRTC.md`. Este
 texto explica como os módulos se encaixam e onde o áudio é transformado.
@@ -27,9 +27,12 @@ texto explica como os módulos se encaixam e onde o áudio é transformado.
                         uma RTCPeerConnection por par
 ```
 
-Com `n` participantes existem `n(n-1)/2` conexões diretas: 1 link para 2
+Com `n` participantes existem `n(n-1)/2` links: 1 link para 2
 participantes, 28 links para 8. Cada peer envia seu Opus para todos os outros e
 decodifica/mixa localmente o que recebe.
+
+Quando o ICE não encontra um caminho direto, o link pode usar um relay TURN; o
+RTP continua sendo ponto a ponto no nível WebRTC, mas passa pelo servidor TURN.
 
 O host é apenas um coordenador efêmero. Ele não encaminha, decodifica nem mixa
 mídia. Se o host cair, as conexões de áudio entre os demais continuam ativas.
@@ -88,11 +91,11 @@ ui/
 └── app.js                         # invoke/listen da API global do Tauri
 ```
 
-O app Tauri usa `CallSession`, `SessionStatus` e `RendezvousServer` por meio de
-comandos (`join_call`, `leave_call`, `get_status`, `start_local_server`). O
-frontend é estático, não tem bundler e conversa com o Rust pela API global do
-Tauri. A sessão roda em uma tarefa própria; o status é enviado por
-`session-status` e o fim por `session-ended`.
+O app Tauri usa `CallSession` e `SessionStatus` por meio de comandos
+(`join_call`, `leave_call`, `get_status`). O frontend é estático, não tem
+bundler e conversa com o Rust pela API global do Tauri. A sessão roda em uma
+tarefa própria; o status é enviado por `session-status` e o fim por
+`session-ended`.
 
 Os módulos `audio_types`, `audio_io` e `audio_dsp` continuam sendo caixas-pretas.
 O código de rede só usa suas APIs públicas: ring buffers, `AudioEncoder`,
@@ -112,21 +115,23 @@ O código de rede só usa suas APIs públicas: ring buffers, `AudioEncoder`,
 | `signaling::server` | Registrar salas e encaminhar envelopes opacos | Não decide host, não guarda histórico, não vê mídia |
 | `webrtc_transport` | Uma `RTCPeerConnection` por par, tracks Opus, ICE e DataChannel | Não conhece `cpal`, ring buffers nem regras de roster |
 | `call_session` | Admissão, roster, heartbeat, eleição e ligação com áudio | Não implementa codec nem jitter buffer |
-| `src-tauri` | Estado da UI, comandos Tauri, eventos e servidor local opcional | Não implementa rede, áudio nem jitter buffer |
+| `src-tauri` | Estado da UI, comandos Tauri e eventos | Não implementa rede, áudio nem jitter buffer |
 | `ui` | Formulário, status, participantes e registro | Não acessa rede ou hardware diretamente |
 
 ## Planos de comunicação
 
 | Plano | Transporte | Conteúdo |
 |---|---|---|
-| Sinalização | WebSocket com JSON para o Rendezvous | `JoinRequest`, `JoinAccepted`, `JoinRejected`, `Offer`, `Answer`, `IceCandidate`, `RosterUpdate`, `HostClaim`, `HostTransfer`, `Leave` |
+| Sinalização | WebSocket sobre TLS (`wss://`) com JSON para o Rendezvous | `JoinRequest`, `JoinAccepted`, `JoinRejected`, `Offer`, `Answer`, `IceCandidate`, `RosterUpdate`, `HostClaim`, `HostTransfer`, `Leave` |
 | Controle | DataChannel `hydrargyum.ctrl` em cada link | `Hello`, `Heartbeat`, `RosterSnapshot`, `SyncRequest`, `HostClaim`, `HostTransfer`, `Leave` |
 | Mídia | RTP/SRTP na `RTCPeerConnection` de cada par | Opus mono, 48 kHz, payload type 111, pacotes de 20 ms |
 | Reservado | DataChannel `hydrargyum.chat` | Nada é enviado no MVP |
 
 O servidor Rendezvous não interpreta o roster nem o host. Ele só mantém os
 sockets de cada sala e encaminha `payload` para um peer ou para todos, exceto o
-remetente.
+remetente. O cliente exige `wss://`; na implantação de referência, o binário
+`rendezvous` fala WebSocket sem TLS apenas em `127.0.0.1`, atrás do proxy que
+termina o TLS.
 
 ## Entrada na sala
 
@@ -175,7 +180,8 @@ Cada par de participantes tem uma `RTCPeerConnection` própria, criada por
   compatível com o NetEq existente. Não há simulcast, RTX ou vídeo.
 - **ICE:** os candidatos locais saem pela sinalização. Candidatos remotos são
   guardados até a descrição remota ser aplicada. STUN é configurado por padrão;
-  TURN ainda não é configurado.
+  TURN com credenciais de longo prazo pode ser adicionado pela CLI ou interface e
+  entra como candidato de relay quando a conexão direta não funciona.
 - **Ciclo de vida:** links são criados para membros do roster e removidos em
   saída, remoção pelo host ou timeout. A queda do host não fecha os links de
   áudio entre os demais.
@@ -375,8 +381,9 @@ acima são os usados pelo binário; a biblioteca aceita outros valores.
 
 ## Fronteiras e decisões
 
-- **Malha completa, não SFU.** A mídia é sempre direta; o host não vê nem
-  encaminha áudio. Isso mantém a chamada viva durante a sucessão de host.
+- **Malha completa, não SFU.** A mídia é direta entre os peers ou relayada por
+  TURN quando o NAT impede o caminho direto; o host não vê nem encaminha áudio.
+  Isso mantém a chamada viva durante a sucessão de host.
 - **Rendezvous sem autoridade.** O servidor não decide admissão, não guarda
   histórico e não interpreta o roster. A autoridade é o host eleito.
 - **Sem votação.** A eleição usa a ordem FIFO replicada e o menor membro vivo,
@@ -391,7 +398,8 @@ acima são os usados pelo binário; a biblioteca aceita outros valores.
 
 ## O que ainda não existe
 
-- Servidor TURN e configuração de relay para NATs restritivos.
+- Credenciais TURN temporárias (REST API) e política de relay obrigatório; o
+  TURN estático com `turn:`/`turns:` é suportado.
 - Reconexão automática após queda de rede ou do Rendezvous.
 - Consenso contra partições arbitrárias (split-brain temporário é possível).
 - Chat de texto e sincronização de histórico.

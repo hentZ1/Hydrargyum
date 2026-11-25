@@ -3,15 +3,15 @@ use clap::Parser;
 use hydrargyum::modules::call_session::{CallSession, SessionConfig};
 use hydrargyum::modules::webrtc_transport::TransportConfig;
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "hydrargyum",
     version,
     about = "Chamada de voz P2P em malha completa (2 a 8 participantes)"
 )]
 struct Args {
-    /// URL WebSocket do servidor Rendezvous.
-    #[arg(long, default_value = "ws://127.0.0.1:9000")]
+    /// URL `wss://` do servidor Rendezvous.
+    #[arg(long)]
     server: String,
 
     /// Nome da sala.
@@ -26,9 +26,17 @@ struct Args {
     #[arg(long)]
     no_audio: bool,
 
-    /// Não usa STUN; adequado para testes em loopback.
-    #[arg(long)]
-    loopback: bool,
+    /// URL do TURN (`turn:...` ou `turns:...`) para relay de mídia.
+    #[arg(long, value_name = "URL")]
+    turn: Option<String>,
+
+    /// Usuário do TURN.
+    #[arg(long, value_name = "USUARIO", requires = "turn")]
+    turn_user: Option<String>,
+
+    /// Senha do TURN. Prefira a variável HYDRARGYUM_TURN_PASSWORD.
+    #[arg(long, value_name = "SENHA", requires = "turn")]
+    turn_password: Option<String>,
 }
 
 #[tokio::main]
@@ -36,11 +44,22 @@ async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args = Args::parse();
-    let transport = if args.loopback {
-        TransportConfig::loopback()
-    } else {
-        TransportConfig::default()
-    };
+    let mut transport = TransportConfig::default();
+
+    if let Some(turn) = args.turn.as_deref() {
+        let username = args
+            .turn_user
+            .as_deref()
+            .context("--turn exige --turn-user")?;
+        let password = args
+            .turn_password
+            .clone()
+            .or_else(|| std::env::var("HYDRARGYUM_TURN_PASSWORD").ok())
+            .context("--turn exige --turn-password ou HYDRARGYUM_TURN_PASSWORD")?;
+        transport = transport
+            .with_turn(turn.to_owned(), username.to_owned(), password)
+            .context("configuração TURN inválida")?;
+    }
 
     let config = SessionConfig {
         rendezvous_url: args.server,

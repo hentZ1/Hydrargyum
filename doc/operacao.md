@@ -24,9 +24,12 @@ Rendezvous nunca vê mídia. Para a visão de arquitetura, veja
 - Para a interface Tauri no Linux, as dependências de sistema do Tauri v2
   (WebKitGTK 4.1, GTK3 e librsvg; no Arch, por exemplo, `webkit2gtk-4.1`,
   `gtk3` e `librsvg`). Consulte a documentação do Tauri para a sua distro.
-- Para chamadas entre máquinas: conectividade TCP até a porta do Rendezvous e UDP
-  entre os peers. STUN é usado por padrão; redes simétricas exigem TURN, que
-  ainda não está configurado.
+- Conectividade TCP até o proxy TLS do Rendezvous (normalmente 443) e UDP entre
+  os peers. STUN é usado por padrão; redes simétricas ou CGNAT exigem um
+  servidor TURN configurado na CLI ou na interface.
+- O cliente exige um Rendezvous atrás de TLS (`wss://`) e, se necessário, TURN.
+  O cliente confia nas CAs públicas do `webpki-roots`; o certificado do servidor
+  precisa ser válido para o nome usado na URL.
 - Para testes locais, nenhuma placa de som é necessária com `--no-audio`.
 
 Dependências principais (veja `Cargo.toml`):
@@ -40,7 +43,8 @@ Dependências principais (veja `Cargo.toml`):
 | `rtc` | 0.21.0 | PeerConnection, SDP, ICE e RTP/SRTP |
 | `webrtc` | 0.21.0 | Tipos e tracks WebRTC |
 | `tokio` | 1.54.1 | Runtime assíncrono |
-| `tokio-tungstenite` | 0.30.0 | WebSocket do Rendezvous |
+| `tokio-tungstenite` | 0.30.0 | WebSocket do Rendezvous, com TLS para `wss://` |
+| `rustls` | 0.23 | TLS do cliente (`ring` e TLS 1.2) |
 | `serde` / `serde_json` | 1.0 | Protocolo de sinalização e controle |
 | `clap` | 4.6 | CLI dos dois binários |
 | `env_logger` | 0.11 | Logging dos binários e da interface |
@@ -80,9 +84,10 @@ cargo check --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
-O `cargo test` padrão roda 35 testes ativos e ignora 1 teste de hardware:
+O `cargo test` padrão roda 40 testes ativos e ignora 1 teste de hardware:
 
-- 19 testes unitários da biblioteca (roster, eleição, protocolo, constantes);
+- 24 testes unitários da biblioteca (roster, eleição, protocolo, constantes,
+  configuração de TURN e exigência de `wss://`);
 - 3 de codec;
 - 1 de NetEq;
 - 1 de receiver;
@@ -95,52 +100,74 @@ Nenhum teste de rede abre microfone ou alto-falante.
 
 ## Executando uma chamada
 
-### 1. Inicie o Rendezvous
+### 1. Publique o Rendezvous com TLS
+
+O binário escuta WebSocket em `127.0.0.1:9000` por padrão:
 
 ```bash
 cargo run --bin rendezvous -- --bind 127.0.0.1:9000
 ```
 
-O binário escuta WebSocket em `127.0.0.1:9000` por padrão. A opção `--bind`
-aceita qualquer endereço e porta, por exemplo `0.0.0.0:9000` para aceitar
-conexões da rede local.
+O cliente só aceita `wss://`. Mantenha o Rendezvous atrás de um proxy reverso
+com certificado público e não exponha a porta 9000. O guia completo está em
+[Implantação de referência](../deploy/README.md).
 
 ### 2. Inicie de 2 a 8 clientes
 
-Em terminais separados:
+Em terminais separados, informe a URL pública `wss://`:
 
 ```bash
-cargo run --bin hydrargyum -- --name Alice
-cargo run --bin hydrargyum -- --name Bob
+cargo run --bin hydrargyum -- \
+  --server wss://rendezvous.exemplo.com \
+  --room teste \
+  --name Alice
+
+cargo run --bin hydrargyum -- \
+  --server wss://rendezvous.exemplo.com \
+  --room teste \
+  --name Bob
 ```
 
 O primeiro cliente encontra a sala vazia e se torna host. Os seguintes pedem
 admissão ao host. Use `Ctrl-C` para sair; o host faz transferência graciosa para
 o participante vivo mais antigo.
 
-Para testar em uma única máquina sem STUN:
-
-```bash
-cargo run --bin hydrargyum -- --loopback --name Alice
-cargo run --bin hydrargyum -- --loopback --name Bob
-cargo run --bin hydrargyum -- --loopback --name Carol
-```
-
 Para testar sem placa de som (CI, servidor ou depuração):
 
 ```bash
-cargo run --bin hydrargyum -- --no-audio --loopback --name Headless
+cargo run --bin hydrargyum -- \
+  --server wss://rendezvous.exemplo.com \
+  --room teste \
+  --name Headless \
+  --no-audio
 ```
 
 ### Opções do cliente
 
 | Opção | Padrão | Efeito |
 |---|---|---|
-| `--server` | `ws://127.0.0.1:9000` | URL WebSocket do Rendezvous |
+| `--server` | obrigatório | URL `wss://` do Rendezvous |
 | `--room` | `geral` | Nome lógico da sala |
 | `--name` | `Hydrargyum` | Nome exibido aos demais |
 | `--no-audio` | desligado | Não abre microfone/alto-falante |
-| `--loopback` | desligado | Remove STUN; use apenas quando todos os peers são locais |
+| `--turn` | vazio | URL do TURN (`turn:...` ou `turns:...`) |
+| `--turn-user` | vazio | Usuário do TURN; exige `--turn` |
+| `--turn-password` | vazio | Senha do TURN; prefira `HYDRARGYUM_TURN_PASSWORD` |
+
+Exemplo com TURN:
+
+```bash
+HYDRARGYUM_TURN_PASSWORD='senha-forte' cargo run --bin hydrargyum -- \
+  --server wss://rendezvous.exemplo.com \
+  --turn 'turn:turn.exemplo.com:3478?transport=udp' \
+  --turn-user hydrargyum \
+  --name Alice
+```
+
+A senha passada em `--turn-password` aparece na lista de processos do sistema;
+prefira a variável de ambiente. O TURN é adicionado ao STUN padrão e usado como
+fallback quando a conexão direta não funciona. Ainda não há opção de relay
+obrigatório na CLI.
 
 ### Opções do servidor
 
@@ -157,47 +184,45 @@ npm run tauri dev
 
 Na janela:
 
-1. Clique em **Iniciar servidor local** para abrir um Rendezvous em
-   `0.0.0.0:9000`, ou informe a URL de um servidor já existente.
+1. Informe a URL `wss://` de um Rendezvous publicado atrás de um proxy com TLS.
 2. Preencha a sala e o nome. Para testar sem placa de som, desmarque
    **Usar microfone e alto-falante**.
-3. Use **Modo loopback** apenas quando todos os participantes estiverem na mesma
-   máquina. Em rede, deixe desmarcado para usar STUN.
+3. Se a rede exigir relay, abra **Configuração TURN (opcional)** e informe a URL,
+   o usuário e a senha do TURN. Os campos ficam desabilitados durante a chamada.
 4. Clique em **Entrar na chamada**. O painel mostra estado, peer local,
    participante, host, total de participantes, links conectados e áudio.
 5. **Sair** encerra a sessão; se você for o host, a transferência para o membro
    vivo mais antigo é feita antes de fechar.
 
-Para duas pessoas na mesma rede, uma inicia o servidor local e a outra usa
-`ws://IP-DA-MÁQUINA:9000` no campo de servidor. As duas precisam estar na mesma
-sala. O servidor local não tem autenticação; use-o apenas em rede confiável.
+A interface não inicia servidor local, não oferece modo loopback e rejeita
+`ws://`. O Rendezvous precisa estar acessível por `wss://`; para publicá-lo,
+siga [Implantação de referência](../deploy/README.md).
 
 O app usa `CallSession` e `SessionStatus` da biblioteca. O frontend fica em `ui`
 (HTML/CSS/JS estático) e a ponte Rust em `src-tauri/src/lib.rs`; o núcleo de
 áudio não foi alterado.
 
-### Chamada na rede local
+### Chamada pela internet (wss + TURN)
 
-No servidor ou em uma máquina da rede:
+Para duas pessoas em redes diferentes, o caminho de produção é:
 
-```bash
-cargo run --bin rendezvous -- --bind 0.0.0.0:9000
-```
+1. Publicar o Rendezvous atrás de TLS em um domínio, por exemplo
+   `wss://rendezvous.exemplo.com`. O proxy reverso (Caddy/Nginx) termina o TLS e
+   encaminha WebSocket para `127.0.0.1:9000`.
+2. Instalar um servidor TURN com credenciais de longo prazo, por exemplo
+   `turn:turn.exemplo.com:3478?transport=udp` e, opcionalmente,
+   `turns:turn.exemplo.com:5349?transport=tcp`.
+3. No cliente, usar a URL `wss://` e preencher a seção TURN da interface ou as
+   opções `--turn`, `--turn-user` e `HYDRARGYUM_TURN_PASSWORD`.
 
-Nos clientes:
+O TURN transporta a mídia quando o NAT impede a conexão direta. A sinalização
+continua indo pelo Rendezvous; o servidor Rendezvous nunca vê os pacotes Opus.
+O guia passo a passo, com Caddy, coturn, systemd e firewall, está em
+[Implantação de referência](../deploy/README.md).
 
-```bash
-cargo run --bin hydrargyum -- \
-  --server ws://192.168.0.10:9000 \
-  --room teste \
-  --name Alice
-```
-
-Libere TCP 9000 no host do Rendezvous e UDP de saída/entrada nos clientes. O
-WebRTC escolhe portas UDP efêmeras; não há porta UDP fixa configurada no MVP.
-
-O Rendezvous não tem autenticação nem TLS próprio. Use-o apenas em rede
-confiável ou atrás de um proxy reverso com `wss://`.
+Uma VPN mesh (Tailscale/ZeroTier) pode fornecer o caminho de rede, mas o campo
+de servidor continua exigindo uma URL `wss://` válida. Ela não substitui o TURN
+em redes onde a VPN não é permitida.
 
 ## O que observar
 
@@ -226,7 +251,9 @@ cargo test --test mesh_media_tests -- --nocapture
 ```
 
 `tests/network_tests.rs` sobe um `RendezvousServer` em memória e sessões sem
-áudio. Ele cobre:
+áudio. O Rendezvous efêmero fala `ws://` no loopback; os testes usam o bypass
+interno `allow_insecure_transport`, que não é exposto pela CLI nem pela
+interface. Ele cobre:
 
 1. dois peers estabelecem a malha e desconectam graciosamente;
 2. entradas simultâneas convergem sem split-brain;
@@ -360,7 +387,7 @@ handle.leave(participant_id);
 | `max_participants` | `TransportConfig` | 8 | Limite rígido da sala |
 | `heartbeat_interval` | `TransportConfig` | 1 s | Frequência dos heartbeats |
 | `peer_timeout` | `TransportConfig` | 3.500 ms | Tempo até declarar host/peer morto; precisa ser > 3.000 ms |
-| `ice_servers` | `TransportConfig` | STUN Cloudflare | Descoberta de caminho; vazio em `loopback()` |
+| `ice_servers` | `TransportConfig` | STUN Cloudflare + TURN opcional | Descoberta e relay; vazio nos testes de loopback |
 | `udp_bind` | `TransportConfig` | `0.0.0.0:0` | Endereço local para ICE |
 | `join_timeout` | `SessionConfig` | 20 s | Tempo máximo esperando admissão |
 | `signaling_timeout` | `SessionConfig` | 5 s | Tempo para o `Registered` inicial |
@@ -416,6 +443,35 @@ handle.leave(participant_id);
 - O `--server` aponta para o endereço e porta corretos?
 - Firewall libera TCP na porta do Rendezvous?
 - Em outra máquina, o servidor foi iniciado com `--bind 0.0.0.0:9000`?
+- Com `wss://`, o proxy reverso está no ar e encaminha WebSocket para o
+  Rendezvous? Teste `curl -I https://seu-dominio` e confira os logs do Caddy/Nginx.
+
+### Falha de TLS em `wss://`
+
+- O certificado é válido para o nome exato usado na URL e foi emitido por uma CA
+  pública? O cliente usa `webpki-roots`, não um certificado autoassinado.
+- O proxy está configurado para WebSocket (`Upgrade`/`Connection`) e para o mesmo
+  domínio do certificado?
+- Em redes com inspeção TLS, pode ser necessário instalar a CA corporativa no
+  sistema e recompilar com `rustls-tls-native-roots`; o build padrão usa as raízes
+  públicas.
+- Erros como `tls handshake eof` normalmente indicam que o servidor encerrou a
+  conexão; confira o proxy, a versão de TLS e o nome do host.
+
+### TURN não funciona
+
+- A URL começa com `turn:` ou `turns:`? Use `?transport=udp` ou
+  `?transport=tcp` quando precisar fixar o transporte.
+- Usuário e senha são os mesmos configurados no coturn? A senha não pode ficar
+  vazia.
+- No servidor, as portas 3478/TCP-UDP e a faixa de relay UDP
+  (`49152-65535` por padrão) estão liberadas? `turns:` também exige 5349/TCP.
+- O `external-ip` do coturn aponta para o IP público correto?
+- Nos logs do cliente, procure candidatos `relay`. Sem TURN configurado, só
+  aparecem candidatos `host`/`srflx`.
+- Se o TURN estiver atrás de NAT, o servidor precisa de IP público ou de
+  `external-ip`/port forwarding corretos; TURN não funciona atrás de NAT sem
+  essas regras.
 
 ### `JoinTimeout`
 
@@ -442,15 +498,6 @@ capacidade. Não há fila de espera.
 - Veja o terminal do `npm run tauri dev`: erros de build ou de WebKit aparecem
   ali, não no painel da interface.
 
-### O botão “Iniciar servidor local” falha
-
-A porta 9000 pode já estar em uso. Encerre o processo antigo ou inicie o
-Rendezvous pela CLI em outra porta e informe a URL no campo de servidor:
-
-```bash
-cargo run --bin rendezvous -- --bind 0.0.0.0:9001
-```
-
 ### A interface não captura áudio
 
 - O checkbox **Usar microfone e alto-falante** está marcado?
@@ -472,21 +519,23 @@ cargo run --bin rendezvous -- --bind 0.0.0.0:9001
 
 1. O link aparece em `connected_peers` ou nos logs de estado `Connected`?
 2. Os dois peers estão na mesma sala e no mesmo Rendezvous?
-3. Use `--loopback` apenas quando todos estão na mesma máquina. Em rede, o
-   padrão é STUN; não use `--loopback`.
+3. A URL do Rendezvous começa com `wss://` e o proxy encaminha WebSocket? O
+   cliente rejeita `ws://` antes de tentar conectar.
 4. Firewall/NAT liberam UDP entre os peers? STUN descobre o endereço público,
-   mas NAT simétrico ou firewall restritivo exige TURN, ainda não implementado.
-5. O payload type é 111 e o timestamp avança 960 por pacote de 20 ms?
-6. `push_packet` está retornando `true`?
-7. O ring de reprodução está recebendo frames? O receiver só escreve se houver
+   mas NAT simétrico, CGNAT ou firewall restritivo exige TURN configurado.
+5. O TURN está com URL, usuário e senha corretos, e as portas de relay estão
+   liberadas no servidor? Veja a seção de TURN acima.
+6. O payload type é 111 e o timestamp avança 960 por pacote de 20 ms?
+7. `push_packet` está retornando `true`?
+8. O ring de reprodução está recebendo frames? O receiver só escreve se houver
    participantes e espaço.
 
 ### Áudio de um lado só
 
 - Um dos links pode ter ICE incompleto; confira os logs de candidatos e de
   `ConnectionStateChanged`.
-- NAT/firewall assimétrico pode bloquear uma direção. TURN resolveria; não há
-  fallback no MVP.
+- NAT/firewall assimétrico pode bloquear uma direção. Configure TURN e confira
+  nos logs se há candidato `relay`; o TURN é fallback, não força todo o tráfego.
 - O peer pode ter entrado no roster sem DataChannel pronto; aguarde a carência de
   10 s e o próximo heartbeat.
 
@@ -559,7 +608,12 @@ No app Tauri, os logs detalhados aparecem no terminal do `npm run tauri dev`; o
 painel **Registro** mostra os eventos de alto nível da interface. Para depurar:
 
 ```bash
-RUST_LOG=hydrargyum=debug cargo run --bin hydrargyum -- --loopback --name Alice
+RUST_LOG=hydrargyum=debug cargo run --bin hydrargyum -- \
+  --server wss://rendezvous.exemplo.com --room teste --name Alice
+HYDRARGYUM_TURN_PASSWORD='senha-forte' RUST_LOG=hydrargyum=debug,rtc_ice=debug \
+  cargo run --bin hydrargyum -- \
+  --server wss://rendezvous.exemplo.com \
+  --turn 'turn:turn.exemplo.com:3478' --turn-user hydrargyum
 RUST_LOG=hydrargyum::signaling=trace cargo run --bin rendezvous
 RUST_LOG=hydrargyum=debug npm run tauri dev
 ```
@@ -585,11 +639,12 @@ podem alocar, mas não devem bloquear a thread de áudio.
 Antes de considerar a chamada pronta:
 
 - [ ] `cargo build` passa.
-- [ ] `cargo test` passa (35 ativos + 1 ignorado).
+- [ ] `cargo test` passa (40 ativos + 1 ignorado).
 - [ ] `cargo fmt --check` passa.
 - [ ] `cargo clippy --all-targets -- -D warnings` passa.
 - [ ] `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` passa.
-- [ ] `npm run tauri dev` abre a janela e o botão de servidor local funciona.
+- [ ] `npm run tauri dev` abre a janela e aceita uma URL `wss://`; `ws://` é
+      rejeitado sem tentar conectar.
 - [ ] `cargo test --test hardware_tests -- --ignored --nocapture` passa com
       microfone, se você for testar som local.
 - [ ] Dois clientes com áudio se ouvem.
@@ -600,10 +655,17 @@ Antes de considerar a chamada pronta:
 - [ ] Matar o host faz a eleição em menos de ~4 s e o áudio dos demais continua.
 - [ ] `Ctrl-C` no host transfere o host sem derrubar os links restantes.
 - [ ] Logs mostram heartbeats e o novo `epoch` após failover.
+- [ ] `wss://` conecta com certificado público e o proxy encaminha WebSocket.
+- [ ] Com TURN configurado, os logs mostram candidatos `relay` e a chamada
+      funciona entre redes com NAT restritivo.
 
 ## Limitações e próximos passos
 
-- Não há TURN, então NATs restritivos podem impedir a conexão.
+- TURN é suportado com credenciais estáticas, mas ainda não há TURN REST API,
+  credenciais temporárias ou política de relay obrigatório.
+- `wss://` exige um proxy reverso com certificado público; o Rendezvous não tem
+  TLS nem autenticação próprios.
+- O relay TURN aumenta latência e banda; ele é fallback, não um SFU.
 - Não há reconexão automática após queda de rede ou do Rendezvous.
 - Split-brain temporário é possível em partições; o maior `epoch` converge
   quando a rede se cura.

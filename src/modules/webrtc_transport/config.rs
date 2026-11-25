@@ -6,6 +6,8 @@ use webrtc::peer_connection::RTCIceServer;
 
 use crate::modules::audio_types::OPUS_PAYLOAD_TYPE;
 
+use super::TransportError;
+
 /// Limite rígido de participantes ativos por sala, incluindo o host.
 pub const MAX_PARTICIPANTS: usize = 8;
 
@@ -14,13 +16,31 @@ pub const OPUS_CLOCK_RATE: u32 = 48_000;
 pub const OPUS_CHANNELS: u16 = 1;
 
 /// Configuração da malha e do handshake.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TransportConfig {
     pub ice_servers: Vec<RTCIceServer>,
     pub udp_bind: String,
     pub heartbeat_interval: Duration,
     pub peer_timeout: Duration,
     pub max_participants: usize,
+}
+
+impl std::fmt::Debug for TransportConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Credenciais de TURN nunca devem aparecer em logs.
+        let ice_urls: Vec<&[String]> = self
+            .ice_servers
+            .iter()
+            .map(|server| server.urls.as_slice())
+            .collect();
+        f.debug_struct("TransportConfig")
+            .field("ice_servers", &ice_urls)
+            .field("udp_bind", &self.udp_bind)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("peer_timeout", &self.peer_timeout)
+            .field("max_participants", &self.max_participants)
+            .finish()
+    }
 }
 
 impl Default for TransportConfig {
@@ -40,12 +60,34 @@ impl Default for TransportConfig {
 }
 
 impl TransportConfig {
-    /// Configuração sem STUN, adequada para testes em loopback.
+    /// Configuração sem STUN/TURN, adequada para testes em loopback.
     pub fn loopback() -> Self {
         Self {
             ice_servers: Vec::new(),
             ..Self::default()
         }
+    }
+
+    /// Adiciona um servidor TURN com credenciais de longo prazo.
+    ///
+    /// `url` deve usar `turn:` ou `turns:`. Usuário e credencial são
+    /// obrigatórios. A URL é validada antes de entrar na configuração.
+    pub fn with_turn(
+        mut self,
+        url: impl Into<String>,
+        username: impl Into<String>,
+        credential: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        let server = RTCIceServer {
+            urls: vec![url.into()],
+            username: username.into(),
+            credential: credential.into(),
+        };
+        server.urls().map_err(|error| {
+            TransportError::InvalidState(format!("servidor TURN inválido: {error}"))
+        })?;
+        self.ice_servers.push(server);
+        Ok(self)
     }
 
     pub fn opus_parameters() -> RTCRtpCodecParameters {
@@ -66,5 +108,62 @@ impl TransportConfig {
         let mut media_engine = MediaEngine::default();
         media_engine.register_codec(Self::opus_parameters(), RtpCodecKind::Audio)?;
         Ok(media_engine)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_valido_e_adicionado() {
+        let config = TransportConfig::default()
+            .with_turn(
+                "turn:turn.example.com:3478?transport=udp",
+                "alice",
+                "segredo",
+            )
+            .expect("TURN válido");
+
+        assert_eq!(config.ice_servers.len(), 2);
+        assert_eq!(config.ice_servers[1].username, "alice");
+        assert_eq!(config.ice_servers[1].credential, "segredo");
+        assert_eq!(
+            config.ice_servers[1].urls,
+            vec!["turn:turn.example.com:3478?transport=udp"]
+        );
+    }
+
+    #[test]
+    fn turn_sem_credenciais_falha() {
+        let result = TransportConfig::default().with_turn(
+            "turn:turn.example.com:3478?transport=udp",
+            "",
+            "",
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn turn_com_tls_e_aceito() {
+        let config = TransportConfig::default()
+            .with_turn(
+                "turns:turn.example.com:5349?transport=tcp",
+                "alice",
+                "segredo",
+            )
+            .expect("turns válido");
+        assert_eq!(config.ice_servers.len(), 2);
+    }
+
+    #[test]
+    fn debug_nao_expoe_credenciais() {
+        let config = TransportConfig::default()
+            .with_turn("turn:turn.example.com:3478", "alice", "segredo")
+            .expect("TURN válido");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("alice"));
+        assert!(!debug.contains("segredo"));
+        assert!(debug.contains("turn:turn.example.com:3478"));
     }
 }

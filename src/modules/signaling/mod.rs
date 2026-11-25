@@ -27,4 +27,7 @@ pub enum SignalingError {
 
     #[error("erro de transporte: {0}")]
     Transport(String),
+
+    #[error("URL do Rendezvous inválida: {0}")]
+    InvalidUrl(String),
 }
