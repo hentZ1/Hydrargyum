@@ -1,3 +1,8 @@
+[workspace]
+members = ["src-tauri"]
+default-members = ["src-tauri"]
+resolver = "2"
+
 [package]
 name = "hydrargyum"
 version = "0.2.0"
@@ -14,6 +19,12 @@ futures-util = "0.3.34"
 log = "0.4.34"
 neteq = { version = "0.9.1", default-features = false }
 opus = "0.4.0"
+aead = "0.5"
+ring = "0.17.14"
+rcgen = "0.14"
+sha2 = "0.10"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rand = "0.8"
 ringbuf = "0.5.1"
 rtc = { version = "0.21.0", default-features = false, features = ["crypto-ring"] }
 # O tokio-tungstenite desabilita as features padrão do rustls. TLS 1.2 e o
@@ -29,3 +40,11 @@ webrtc = "0.21.0"
 
 [dev-dependencies]
 anyhow = "1.0.104"
+
+# Aplica a todo o workspace, incluindo o app desktop.
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

@@ -24,12 +24,12 @@ Rendezvous nunca vê mídia. Para a visão de arquitetura, veja
 - Para a interface Tauri no Linux, as dependências de sistema do Tauri v2
   (WebKitGTK 4.1, GTK3 e librsvg; no Arch, por exemplo, `webkit2gtk-4.1`,
   `gtk3` e `librsvg`). Consulte a documentação do Tauri para a sua distro.
-- Conectividade TCP até o proxy TLS do Rendezvous (normalmente 443) e UDP entre
-  os peers. STUN é usado por padrão; redes simétricas ou CGNAT exigem um
-  servidor TURN configurado na CLI ou na interface.
-- O cliente exige um Rendezvous atrás de TLS (`wss://`) e, se necessário, TURN.
-  O cliente confia nas CAs públicas do `webpki-roots`; o certificado do servidor
-  precisa ser válido para o nome usado na URL.
+- Conectividade TCP até o Rendezvous (porta 9000 no modo do host, ou 443 atrás
+  de proxy no modo externo) e UDP entre os peers. STUN é usado por padrão;
+  redes simétricas ou CGNAT exigem TURN.
+- O cliente exige `wss://`. No modo externo ele confia nas CAs públicas do
+  `webpki-roots`; no modo padrão da UI o host gera um certificado autoassinado
+  e o convidado confia na impressão digital fixada no convite.
 - Para testes locais, nenhuma placa de som é necessária com `--no-audio`.
 
 Dependências principais (veja `Cargo.toml`):
@@ -56,13 +56,13 @@ Dependências principais (veja `Cargo.toml`):
 ## Compilar e testar
 
 ```bash
-cargo build
-cargo test
+cargo build --workspace
+cargo test --workspace
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-`cargo build` produz:
+`cargo build --workspace` produz:
 
 - `target/debug/hydrargyum`;
 - `target/debug/rendezvous`.
@@ -80,11 +80,11 @@ projeto por path e grava artefatos em `src-tauri/target`. Para verificar apenas 
 compilação da interface:
 
 ```bash
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo check -p hydrargyum-desktop
+cargo clippy -p hydrargyum-desktop --all-targets -- -D warnings
 ```
 
-O `cargo test` padrão roda 40 testes ativos e ignora 1 teste de hardware:
+O `cargo test --workspace` padrão roda 40 testes ativos e ignora 1 teste de hardware:
 
 - 24 testes unitários da biblioteca (roster, eleição, protocolo, constantes,
   configuração de TURN e exigência de `wss://`);
@@ -105,24 +105,51 @@ Nenhum teste de rede abre microfone ou alto-falante.
 O binário escuta WebSocket em `127.0.0.1:9000` por padrão:
 
 ```bash
-cargo run --bin rendezvous -- --bind 127.0.0.1:9000
+cargo run -p hydrargyum --bin rendezvous -- --bind 127.0.0.1:9000
 ```
 
-O cliente só aceita `wss://`. Mantenha o Rendezvous atrás de um proxy reverso
-com certificado público e não exponha a porta 9000. O guia completo está em
+Em builds de release o cliente só aceita `wss://`; em debug, `ws://` é aceito
+apenas para loopback/LAN (útil para testar a UI contra um Rendezvous local).
+Em produção, mantenha o Rendezvous atrás de um proxy reverso com certificado
+público e não exponha a porta 9000. O guia completo está em
 [Implantação de referência](../deploy/README.md).
+
+### 1b. Sinalizador iniciado pelo próprio host (padrão na UI)
+
+Sem nenhuma variável, o app do host sobe um Rendezvous **com TLS autoassinado**
+em `HYDRARGYUM_HOST_BIND` (padrão `0.0.0.0:9000`) e anuncia o IP da LAN em
+debug. O certificado é gerado a cada chamada e sua impressão digital viaja no
+convite (formato v2); o convidado confia apenas nesse certificado, sem CA externa.
+
+```bash
+cargo run
+```
+
+Para definir o endereço anunciado (obrigatoriamente `wss://`), use:
+
+```bash
+HYDRARGYUM_ADVERTISE_URL='wss://host.exemplo.com' cargo run
+```
+
+A URL precisa chegar até a máquina do host (porta encaminhada ou túnel TCP), mas
+o TLS é terminado pelo próprio app: o certificado fixado no convite é o do app.
+Um proxy HTTP/Caddy que termine TLS apresentaria outro certificado e quebraria
+a fixação. O convidado não configura nada: cola o convite e entra na sala.
+
+As variáveis `HYDRARGYUM_TURN_URL` e `HYDRARGYUM_TURN_SECRET` também valem para
+o Rendezvous embutido e são entregues aos clientes na configuração de ICE.
 
 ### 2. Inicie de 2 a 8 clientes
 
 Em terminais separados, informe a URL pública `wss://`:
 
 ```bash
-cargo run --bin hydrargyum -- \
+cargo run -p hydrargyum --bin hydrargyum -- \
   --server wss://rendezvous.exemplo.com \
   --room teste \
   --name Alice
 
-cargo run --bin hydrargyum -- \
+cargo run -p hydrargyum --bin hydrargyum -- \
   --server wss://rendezvous.exemplo.com \
   --room teste \
   --name Bob
@@ -135,7 +162,7 @@ o participante vivo mais antigo.
 Para testar sem placa de som (CI, servidor ou depuração):
 
 ```bash
-cargo run --bin hydrargyum -- \
+cargo run -p hydrargyum --bin hydrargyum -- \
   --server wss://rendezvous.exemplo.com \
   --room teste \
   --name Headless \
@@ -157,7 +184,7 @@ cargo run --bin hydrargyum -- \
 Exemplo com TURN:
 
 ```bash
-HYDRARGYUM_TURN_PASSWORD='senha-forte' cargo run --bin hydrargyum -- \
+HYDRARGYUM_TURN_PASSWORD='senha-forte' cargo run -p hydrargyum --bin hydrargyum -- \
   --server wss://rendezvous.exemplo.com \
   --turn 'turn:turn.exemplo.com:3478?transport=udp' \
   --turn-user hydrargyum \
@@ -244,10 +271,10 @@ consultar o loop da sessão.
 
 ```bash
 # Malha, admissão, capacidade e failover
-cargo test --test network_tests -- --nocapture
+cargo test -p hydrargyum --test network_tests -- --nocapture
 
 # Opus direto por uma TrackLocalStaticSample
-cargo test --test mesh_media_tests -- --nocapture
+cargo test -p hydrargyum --test mesh_media_tests -- --nocapture
 ```
 
 `tests/network_tests.rs` sobe um `RendezvousServer` em memória e sessões sem
@@ -584,7 +611,7 @@ stream falhou. Verifique se o dispositivo suporta 48 kHz mono.
 ### Teste de hardware falha
 
 ```bash
-cargo test --test hardware_tests -- --ignored --nocapture
+cargo test -p hydrargyum --test hardware_tests -- --ignored --nocapture
 ```
 
 - O microfone padrão está correto?
@@ -608,13 +635,13 @@ No app Tauri, os logs detalhados aparecem no terminal do `npm run tauri dev`; o
 painel **Registro** mostra os eventos de alto nível da interface. Para depurar:
 
 ```bash
-RUST_LOG=hydrargyum=debug cargo run --bin hydrargyum -- \
+RUST_LOG=hydrargyum=debug cargo run -p hydrargyum --bin hydrargyum -- \
   --server wss://rendezvous.exemplo.com --room teste --name Alice
 HYDRARGYUM_TURN_PASSWORD='senha-forte' RUST_LOG=hydrargyum=debug,rtc_ice=debug \
-  cargo run --bin hydrargyum -- \
+  cargo run -p hydrargyum --bin hydrargyum -- \
   --server wss://rendezvous.exemplo.com \
   --turn 'turn:turn.exemplo.com:3478' --turn-user hydrargyum
-RUST_LOG=hydrargyum::signaling=trace cargo run --bin rendezvous
+RUST_LOG=hydrargyum::signaling=trace cargo run -p hydrargyum --bin rendezvous
 RUST_LOG=hydrargyum=debug npm run tauri dev
 ```
 
@@ -638,14 +665,14 @@ podem alocar, mas não devem bloquear a thread de áudio.
 
 Antes de considerar a chamada pronta:
 
-- [ ] `cargo build` passa.
-- [ ] `cargo test` passa (40 ativos + 1 ignorado).
+- [ ] `cargo build --workspace` passa.
+- [ ] `cargo test --workspace` passa (40 ativos + 1 ignorado).
 - [ ] `cargo fmt --check` passa.
-- [ ] `cargo clippy --all-targets -- -D warnings` passa.
-- [ ] `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` passa.
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passa.
+- [ ] `cargo clippy -p hydrargyum-desktop --all-targets -- -D warnings` passa.
 - [ ] `npm run tauri dev` abre a janela e aceita uma URL `wss://`; `ws://` é
       rejeitado sem tentar conectar.
-- [ ] `cargo test --test hardware_tests -- --ignored --nocapture` passa com
+- [ ] `cargo test -p hydrargyum --test hardware_tests -- --ignored --nocapture` passa com
       microfone, se você for testar som local.
 - [ ] Dois clientes com áudio se ouvem.
 - [ ] A interface Tauri mostra os dois participantes e o link conectado quando
@@ -663,8 +690,9 @@ Antes de considerar a chamada pronta:
 
 - TURN é suportado com credenciais estáticas, mas ainda não há TURN REST API,
   credenciais temporárias ou política de relay obrigatório.
-- `wss://` exige um proxy reverso com certificado público; o Rendezvous não tem
-  TLS nem autenticação próprios.
+- No modo de Rendezvous externo, `wss://` exige proxy com certificado público;
+  no modo padrão da UI o host termina TLS com certificado autoassinado fixado no
+  convite, sem CA externa.
 - O relay TURN aumenta latência e banda; ele é fallback, não um SFU.
 - Não há reconexão automática após queda de rede ou do Rendezvous.
 - Split-brain temporário é possível em partições; o maior `epoch` converge

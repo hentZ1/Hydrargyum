@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use rtc::peer_connection::configuration::RTCIceTransportPolicy;
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MediaEngine};
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
 use webrtc::peer_connection::RTCIceServer;
@@ -23,6 +24,9 @@ pub struct TransportConfig {
     pub heartbeat_interval: Duration,
     pub peer_timeout: Duration,
     pub max_participants: usize,
+    /// Política de transporte ICE. `Some(Relay)` força apenas candidatos de
+    /// relay (modo privacidade/teste). `None` (default) usa todos os tipos.
+    pub ice_transport_policy: Option<RTCIceTransportPolicy>,
 }
 
 impl std::fmt::Debug for TransportConfig {
@@ -55,6 +59,7 @@ impl Default for TransportConfig {
             // A especificação exige timeout estritamente maior que 3000 ms.
             peer_timeout: Duration::from_millis(3_500),
             max_participants: MAX_PARTICIPANTS,
+            ice_transport_policy: None,
         }
     }
 }
@@ -66,6 +71,17 @@ impl TransportConfig {
             ice_servers: Vec::new(),
             ..Self::default()
         }
+    }
+
+    /// Força o uso apenas de candidatos de relay (TURN).
+    ///
+    /// Útil apenas para testes que precisam validar o caminho TURN mesmo
+    /// quando a conexão direta seria possível. Não afeta o desempenho de áudio
+    /// em produção, pois o ICE padrão já prefere direto e usa relay só se
+    /// necessário.
+    pub fn force_relay(mut self) -> Self {
+        self.ice_transport_policy = Some(RTCIceTransportPolicy::Relay);
+        self
     }
 
     /// Adiciona um servidor TURN com credenciais de longo prazo.
@@ -83,9 +99,12 @@ impl TransportConfig {
             username: username.into(),
             credential: credential.into(),
         };
-        server.urls().map_err(|error| {
-            TransportError::InvalidState(format!("servidor TURN inválido: {error}"))
-        })?;
+        server
+            .urls()
+            .map_err(|error| TransportError::InvalidState {
+                operacao: "validação de servidor TURN".to_owned(),
+                detalhe: format!("servidor TURN inválido: {error}"),
+            })?;
         self.ice_servers.push(server);
         Ok(self)
     }

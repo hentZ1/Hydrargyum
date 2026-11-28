@@ -6,11 +6,12 @@
 
 pub mod config;
 pub mod control;
+pub mod crypto;
+pub mod error;
 pub mod mesh;
 pub mod peer;
 
 use rtc::rtp;
-use thiserror::Error;
 use webrtc::peer_connection::RTCIceCandidateInit;
 use webrtc::peer_connection::RTCPeerConnectionState;
 
@@ -21,24 +22,22 @@ pub use control::{ChannelRole, channel_role};
 pub use mesh::{MeshTransport, OutboundSignal};
 pub use peer::PeerLink;
 
-#[derive(Debug, Error)]
-pub enum TransportError {
-    #[error("erro WebRTC: {0}")]
-    WebRtc(#[from] webrtc::error::Error),
-
-    #[error("erro de JSON: {0}")]
-    Json(#[from] serde_json::Error),
-
-    #[error("conexão encerrada")]
-    Closed,
-
-    #[error("estado inválido: {0}")]
-    InvalidState(String),
-}
+/// Erros estendidos do transporte WebRTC.
+///
+/// Esta enumeração foi definida em `error.rs` com variantes para signaling,
+/// ICE e TURN, estendendo a enumeração base. Re-exportada de
+/// `crate::modules::webrtc_transport::error::TransportError`.
+pub use crate::modules::webrtc_transport::error::TransportError;
 
 /// Eventos emitidos pelos handlers das `PeerConnection`.
 #[derive(Debug)]
 pub enum TransportEvent {
+    /// Fim da coleta de candidatos ICE (sem trickle): todos os candidatos
+    /// locais de uma vez, para envio único via signaling.
+    IceGatheringDone {
+        peer_id: PeerId,
+        candidates: Vec<RTCIceCandidateInit>,
+    },
     LocalIceCandidate {
         peer_id: PeerId,
         candidate: RTCIceCandidateInit,

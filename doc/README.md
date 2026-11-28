@@ -18,22 +18,37 @@ Este diretório documenta o Hydrargyum: o caminho local de áudio (captura, ring
 ## Começo rápido
 
 ```bash
-# Compilar os binários CLI
-cargo build
+# Rode o aplicativo desktop (membro padrão do workspace).
+# Sem variáveis, em debug o host sobe o próprio Rendezvous TLS autoassinado
+# e anuncia o IP da LAN no convite. O convidado só cola o convite.
+cargo run
 
-# Instalar o CLI Tauri e rodar a interface desktop
-npm install
-npm run tauri dev
+# Para escolher a URL anunciada pelo host (precisa ser wss:// e chegar até a
+# máquina do host — porta encaminhada, Caddy local ou túnel):
+# HYDRARGYUM_ADVERTISE_URL='wss://host.exemplo.com' cargo run
+
+# Para usar um Rendezvous público externo no lugar do servidor do host:
+# HYDRARGYUM_RENDEZVOUS_URL='wss://rendezvous.exemplo.com' cargo run
+# Em debug, ws:// de loopback/LAN também é aceito neste modo:
+# HYDRARGYUM_RENDEZVOUS_URL='ws://127.0.0.1:9000' cargo run
+
+# A UI em ui/ é embutida no binário; alterações nela exigem recompilar.
+
+# Compilar todos os packages, incluindo os binários CLI
+cargo build --workspace
+
+# Binários CLI (o `cargo run` padrão é a UI)
+cargo run -p hydrargyum --bin hydrargyum -- --server wss://... --name Alice
 
 # Rodar toda a suíte (rede incluída)
-cargo test
+cargo test --workspace
 
 # Formatação e lint
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 
 # Teste manual de microfone (precisa de placa de som e interação)
-cargo test --test hardware_tests -- --ignored --nocapture
+cargo test -p hydrargyum --test hardware_tests -- --ignored --nocapture
 ```
 
 O teste de hardware é interativo: ele pede silêncio e depois voz. Ele não roda no CI.

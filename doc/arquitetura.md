@@ -129,9 +129,11 @@ O código de rede só usa suas APIs públicas: ring buffers, `AudioEncoder`,
 
 O servidor Rendezvous não interpreta o roster nem o host. Ele só mantém os
 sockets de cada sala e encaminha `payload` para um peer ou para todos, exceto o
-remetente. O cliente exige `wss://`; na implantação de referência, o binário
-`rendezvous` fala WebSocket sem TLS apenas em `127.0.0.1`, atrás do proxy que
-termina o TLS.
+remetente. O cliente exige `wss://`. Na implantação de referência, o binário
+`rendezvous` fala WebSocket sem TLS em `127.0.0.1`, atrás de um proxy que termina
+o TLS. Na UI, o modo padrão é o host publicar seu próprio Rendezvous com TLS
+autoassinado: a impressão digital do certificado viaja no convite e o convidado
+confia apenas nela.
 
 ## Entrada na sala
 

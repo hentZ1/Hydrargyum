@@ -7,10 +7,13 @@
 use std::time::Duration;
 
 use hydrargyum::modules::call_session::{
-    CallSession, SessionConfig, SessionError, SessionStatus, ShutdownHandle,
+    CallSession, EmbeddedServerConfig, SessionConfig, SessionError, SessionIntent, SessionStatus,
+    ShutdownHandle,
 };
-use hydrargyum::modules::protocol::RejectReason;
+use hydrargyum::modules::protocol::{Invite, RejectReason};
+use hydrargyum::modules::signaling::RendezvousServer;
 use hydrargyum::modules::webrtc_transport::TransportConfig;
+use hydrargyum::modules::webrtc_transport::crypto::RoomSecret;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
@@ -25,7 +28,7 @@ async fn start_rendezvous() -> String {
         .expect("bind do rendezvous");
     let address = listener.local_addr().expect("endereço local");
     tokio::spawn(async move {
-        let _ = hydrargyum::modules::signaling::serve(listener).await;
+        let _ = hydrargyum::modules::signaling::serve(RendezvousServer::new(), listener).await;
     });
     format!("ws://{address}")
 }
@@ -37,15 +40,20 @@ fn test_config(server: &str, room: &str, name: &str) -> SessionConfig {
 
     SessionConfig {
         rendezvous_url: server.to_owned(),
+        rendezvous_addr: None,
+        embedded_server: None,
+        tls_fingerprint: None,
         room: room.to_owned(),
         display_name: name.to_owned(),
         enable_audio: false,
         transport,
         signaling_timeout: Duration::from_secs(3),
         join_timeout: Duration::from_secs(10),
+        room_secret: RoomSecret::new(&[42u8; 32]).expect("segredo de teste"),
         // O Rendezvous efêmero dos testes fala ws:// em loopback. A aplicação,
         // a CLI e os testes de URL continuam exigindo wss://.
         allow_insecure_transport: true,
+        intent: SessionIntent::Create,
     }
 }
 
@@ -216,14 +224,20 @@ async fn nono_participante_e_rejeitado() {
         wait_connected(client, 7).await;
     }
 
-    let (rejected, _shutdown) = CallSession::connect(test_config(&server, room, "peer-8"))
-        .await
-        .expect("o nono peer conecta ao Rendezvous, mas não entra na sala");
-    let rejected_task = tokio::spawn(rejected.run());
-    let result = timeout(FAILOVER_TIMEOUT, rejected_task)
-        .await
-        .expect("timeout aguardando rejeição")
-        .expect("tarefa do nono peer falhou");
+    // A rejeição pode vir do host (JoinRejected via sinalização) ou do próprio
+    // Rendezvous, que limita a sala para evitar abuso de conexões.
+    let result = match CallSession::connect(test_config(&server, room, "peer-8")).await {
+        Ok((rejected, shutdown)) => {
+            let rejected_task = tokio::spawn(rejected.run());
+            let result = timeout(FAILOVER_TIMEOUT, rejected_task)
+                .await
+                .expect("timeout aguardando rejeição")
+                .expect("tarefa do nono peer falhou");
+            drop(shutdown);
+            result
+        }
+        Err(error) => Err(error),
+    };
 
     assert!(matches!(
         result,
@@ -406,6 +420,125 @@ async fn host_gracioso_transfere_para_o_mais_antigo() {
     assert_eq!(status.host_id, Some(expected_host));
 
     stop(second).await;
+}
+
+/// Quem entra com convite numa sala vazia recebe "chamada não está mais ativa"
+/// e nunca faz bootstrap para virar host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn convite_em_sala_vazia_nao_vira_host() {
+    let server = start_rendezvous().await;
+    let invite = Invite::new(
+        server.clone(),
+        RoomSecret::new(&[43u8; 32]).expect("segredo de teste"),
+    )
+    .expect("convite de loopback em debug");
+
+    let mut config = test_config(&server, "", "convidado");
+    config.intent = SessionIntent::Join { invite };
+
+    let result = timeout(CONNECT_TIMEOUT, CallSession::connect(config))
+        .await
+        .expect("timeout conectando com convite");
+    assert!(matches!(result, Err(SessionError::CallNotActive)));
+}
+
+/// Dois clientes se encontram pelo Rendezvous usando apenas o convite: o host
+/// cria a sala e o convidado entra com o segredo recebido fora da banda.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn convite_conecta_dois_clientes_no_rendezvous() {
+    let server = start_rendezvous().await;
+    let mut host = connect(&server, "", "host").await;
+    wait_members(&mut host, 1).await;
+
+    // O mesmo segredo usado por `test_config`; na aplicação ele vem do convite.
+    let invite = Invite::new(
+        server.clone(),
+        RoomSecret::new(&[42u8; 32]).expect("segredo de teste"),
+    )
+    .expect("convite de loopback em debug");
+    let mut guest_config = test_config(&server, "", "convidado");
+    guest_config.intent = SessionIntent::Join { invite };
+
+    let (guest_session, guest_shutdown) =
+        timeout(CONNECT_TIMEOUT, CallSession::connect(guest_config))
+            .await
+            .expect("timeout conectando com convite")
+            .expect("falha conectando com convite");
+
+    let mut guest = Client {
+        peer_id: guest_session.peer_id(),
+        status: guest_session.status_receiver(),
+        shutdown: guest_shutdown,
+        task: tokio::spawn(guest_session.run()),
+    };
+
+    let status = wait_members(&mut guest, 2).await;
+    assert_eq!(status.host_id, Some(host.peer_id));
+    assert!(status.admitted);
+    wait_members(&mut host, 2).await;
+    wait_connected(&mut host, 1).await;
+    wait_connected(&mut guest, 1).await;
+
+    stop(guest).await;
+    stop(host).await;
+}
+
+/// No modo em que o host roda o próprio sinalizador, o convite leva a URL
+/// anunciada e o convidado entra nela — sem servidor público externo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_anuncia_seu_rendezvous_no_convite() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("porta livre");
+    let address = listener.local_addr().expect("endereço local");
+    drop(listener);
+    let advertise_url = format!("wss://{address}");
+
+    let mut host_config = test_config("", "", "host");
+    host_config.embedded_server = Some(EmbeddedServerConfig {
+        // Reproduz o padrão da UI: bind em todas as interfaces, mas o host se
+        // conecta localmente pelo loopback (endereço unspecified não é válido).
+        bind: format!("0.0.0.0:{}", address.port()),
+        advertise_url: advertise_url.clone(),
+    });
+
+    let (host_session, host_shutdown) = timeout(CONNECT_TIMEOUT, CallSession::connect(host_config))
+        .await
+        .expect("timeout conectando no Rendezvous do host")
+        .expect("falha conectando no Rendezvous do host");
+    let invite = host_session.invite().expect("convite do host");
+    assert_eq!(invite.rendezvous_url, advertise_url);
+    assert!(invite.tls_fingerprint.is_some());
+
+    let host_id = host_session.peer_id();
+    let mut host = Client {
+        peer_id: host_id,
+        status: host_session.status_receiver(),
+        shutdown: host_shutdown,
+        task: tokio::spawn(host_session.run()),
+    };
+    wait_members(&mut host, 1).await;
+
+    let mut guest_config = test_config("", "", "convidado");
+    guest_config.intent = SessionIntent::Join { invite };
+    let (guest_session, guest_shutdown) =
+        timeout(CONNECT_TIMEOUT, CallSession::connect(guest_config))
+            .await
+            .expect("timeout conectando com convite do host")
+            .expect("falha conectando com convite do host");
+    let mut guest = Client {
+        peer_id: guest_session.peer_id(),
+        status: guest_session.status_receiver(),
+        shutdown: guest_shutdown,
+        task: tokio::spawn(guest_session.run()),
+    };
+
+    let status = wait_members(&mut guest, 2).await;
+    assert_eq!(status.host_id, Some(host_id));
+    wait_members(&mut host, 2).await;
+    wait_connected(&mut host, 1).await;
+    wait_connected(&mut guest, 1).await;
+
+    stop(guest).await;
+    stop(host).await;
 }
 
 trait SessionStatusExt {

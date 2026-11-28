@@ -8,183 +8,56 @@
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <main class="app">
-      <header class="hero">
-        <div class="brand">
-          <div class="brand-mark" aria-hidden="true">Hg</div>
-          <div>
-            <h1>Hydrargyum</h1>
-            <p class="tagline">Chamada de voz P2P em malha completa</p>
-          </div>
-        </div>
-        <span id="status-badge" class="badge disconnected">Desconectado</span>
+    <main class="window">
+      <header class="titlebar">
+        <div class="app-title">Hydrargyum</div>
+        <span class="status" id="status">Desconectado</span>
       </header>
 
-      <div id="tauri-warning" class="alert hidden" role="alert">
-        Esta interface precisa ser aberta pelo aplicativo Tauri para acessar o
-        microfone, a rede e a sessão de chamada.
+      <div id="tauri-warning" class="banner hidden" role="alert">
+        Abra pelo aplicativo Tauri para acessar microfone e rede.
       </div>
 
-      <section class="card" aria-labelledby="join-title">
-        <div class="section-head">
-          <div>
-            <h2 id="join-title">Entrar na chamada</h2>
-            <p class="muted">2 a 8 participantes, conexão entre todos.</p>
-          </div>
+      <section class="box dial">
+        <label for="name">Nome</label>
+        <input id="name" type="text" value="Você" autocomplete="off" />
+        <label for="invite">Colar convite</label>
+        <input
+          id="invite"
+          type="text"
+          placeholder="hydrargyum://..."
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <div class="buttons">
+          <button id="create" class="raised">Criar chamada</button>
+          <button id="join" class="flat">Entrar com convite</button>
+          <button id="hangup" class="flat danger" disabled>Desligar</button>
         </div>
-
-        <form id="join-form" class="join-form">
-          <label class="field field-wide">
-            <span>Servidor Rendezvous</span>
-            <input
-              id="server"
-              name="server"
-              type="text"
-              placeholder="wss://rendezvous.exemplo.com"
-              spellcheck="false"
-              autocomplete="off"
-              required
-            />
-          </label>
-          <label class="field">
-            <span>Sala</span>
-            <input
-              id="room"
-              name="room"
-              type="text"
-              value="geral"
-              autocomplete="off"
-            />
-          </label>
-          <label class="field">
-            <span>Seu nome</span>
-            <input
-              id="name"
-              name="name"
-              type="text"
-              value="Convidado"
-              autocomplete="off"
-            />
-          </label>
-          <div class="options field-wide">
-            <label class="checkbox">
-              <input id="audio" name="audio" type="checkbox" checked />
-              <span>Usar microfone e alto-falante</span>
-            </label>
-          </div>
-          <details class="advanced field-wide">
-            <summary>Configuração TURN (opcional)</summary>
-            <p class="hint compact">
-              Necessário quando o NAT/firewall impede a conexão direta. Use
-              <code>turn:servidor:3478?transport=udp</code> ou
-              <code>turns:servidor:5349?transport=tcp</code>.
-            </p>
-            <div class="turn-grid">
-              <label class="field field-wide">
-                <span>URL do TURN</span>
-                <input
-                  id="turn-url"
-                  name="turnUrl"
-                  type="text"
-                  placeholder="turn:turn.exemplo.com:3478?transport=udp"
-                  spellcheck="false"
-                  autocomplete="off"
-                />
-              </label>
-              <label class="field">
-                <span>Usuário TURN</span>
-                <input
-                  id="turn-username"
-                  name="turnUsername"
-                  type="text"
-                  autocomplete="off"
-                />
-              </label>
-              <label class="field">
-                <span>Senha TURN</span>
-                <input
-                  id="turn-password"
-                  name="turnPassword"
-                  type="password"
-                  autocomplete="new-password"
-                />
-              </label>
-            </div>
-          </details>
-          <div class="actions field-wide">
-            <button id="join" type="submit" class="button primary">
-              Entrar na chamada
-            </button>
-            <button id="leave" type="button" class="button danger" disabled>
-              Sair
-            </button>
-          </div>
-        </form>
         <p class="hint">
-          Informe um Rendezvous publicado com TLS (<code>wss://</code>). Se o
-          NAT ou o firewall impedir a conexão direta, configure o TURN acima.
-          Chamadas locais em <code>ws://</code> não são permitidas.
+          O convite é o único jeito de entrar. Quem cria a chamada vira o host.
         </p>
       </section>
 
-      <section class="card" aria-labelledby="status-title">
-        <div class="section-head">
-          <h2 id="status-title">Status</h2>
+      <section class="box call hidden" id="call-view">
+        <div class="call-header">
+          <strong id="call-room">Chamada ativa</strong>
+          <span id="call-role" class="call-role">Participante</span>
         </div>
-        <div class="status-grid">
-          <div class="stat">
-            <span class="stat-label">Estado</span>
-            <strong id="stat-state">Desconectado</strong>
-          </div>
-          <div class="stat">
-            <span class="stat-label">Peer local</span>
-            <strong id="stat-peer">—</strong>
-          </div>
-          <div class="stat">
-            <span class="stat-label">Participante</span>
-            <strong id="stat-participant">—</strong>
-          </div>
-          <div class="stat">
-            <span class="stat-label">Host</span>
-            <strong id="stat-host">—</strong>
-          </div>
-          <div class="stat">
-            <span class="stat-label">Participantes</span>
-            <strong id="stat-members">0</strong>
-          </div>
-          <div class="stat">
-            <span class="stat-label">Links conectados</span>
-            <strong id="stat-connected">0</strong>
-          </div>
-          <div class="stat">
-            <span class="stat-label">Áudio</span>
-            <strong id="stat-audio">—</strong>
-          </div>
+        <div id="host-notice" class="host-notice hidden"></div>
+        <div class="participants-box" id="participants">
+          <p class="empty">Nenhum participante.</p>
         </div>
-      </section>
-
-      <section class="card" aria-labelledby="participants-title">
-        <div class="section-head">
-          <h2 id="participants-title">Participantes</h2>
+        <div class="call-stats">
+          <div><span class="label">Estado</span> <span id="call-state">Conectando...</span></div>
+          <div><span class="label">Conectados</span> <span id="call-connected">0</span></div>
         </div>
-        <div id="participants" class="participants">
-          <p class="empty">Entre em uma chamada para ver os participantes.</p>
-        </div>
-      </section>
-
-      <section class="card" aria-labelledby="log-title">
-        <div class="section-head">
-          <h2 id="log-title">Registro</h2>
-          <button id="clear-log" type="button" class="button ghost small">
-            Limpar
-          </button>
-        </div>
-        <div id="log" class="log" role="log" aria-live="polite"></div>
+        <button id="copy-invite" class="flat hidden">Copiar convite</button>
       </section>
 
       <footer class="footer">
         <span>Hydrargyum 0.2.0</span>
-        <span>WebRTC P2P · Opus · 2–8 participantes</span>
+        <span>Voz P2P · 2–8 participantes</span>
       </footer>
     </main>
     <script type="module" src="./app.js"></script>

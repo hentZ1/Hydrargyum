@@ -6,9 +6,16 @@
 use std::fmt;
 use std::str::FromStr;
 
+pub mod invite;
+
+pub use invite::{
+    Invite, InviteError, TLS_FINGERPRINT_LEN, derive_room_id, validate_rendezvous_url,
+};
+
 use rtc::peer_connection::transport::RTCIceCandidateInit;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use webrtc::peer_connection::RTCIceServer;
 
 /// Label do DataChannel de controle da chamada.
 pub const CONTROL_CHANNEL_LABEL: &str = "hydrargyum.ctrl";
@@ -163,6 +170,10 @@ pub enum SignalPayload {
     IceCandidate {
         candidate: RTCIceCandidateInit,
     },
+    /// Múltiplos candidatos ICE de uma vez (modo sem trickle).
+    IceCandidates {
+        candidates: Vec<RTCIceCandidateInit>,
+    },
     /// Atualização de roster para peers que ainda não têm canal de controle.
     RosterUpdate {
         roster: RosterSnapshot,
@@ -219,6 +230,69 @@ pub enum ControlMessage {
     },
 }
 
+/// Um servidor ICE (STUN ou TURN) a ser usado pelo cliente.
+///
+/// `urls` lista os endereços do servidor. `username` e `credential` são
+/// opcionais: apenas servidores TURN precisam delas.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IceServer {
+    pub urls: Vec<String>,
+    pub username: Option<String>,
+    pub credential: Option<String>,
+}
+
+impl IceServer {
+    /// Converte para o tipo de servidor ICE do WebRTC (`RTCIceServer`).
+    ///
+    /// Campos opcionais (`username`, `credential`) default para string vazia
+    /// quando ausentes — servidores STUN não precisam deles.
+    pub fn into_rtc(self) -> RTCIceServer {
+        RTCIceServer {
+            urls: self.urls,
+            username: self.username.unwrap_or_default(),
+            credential: self.credential.unwrap_or_default(),
+        }
+    }
+}
+
+/// Códigos de erro tipados do servidor Rendezvous.
+///
+/// Permitem que a interface mostre uma mensagem específica para cada
+/// falha (sala cheia, sala inexistente, limite excedido, etc.).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ErrorCode {
+    RoomFull,
+    RoomNotFound,
+    RateLimited,
+    InvalidRoom,
+    DuplicatePeer,
+    Internal,
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Self::RoomFull => "sala cheia",
+            Self::RoomNotFound => "sala inexistente",
+            Self::RateLimited => "limite excedido",
+            Self::InvalidRoom => "sala inválida",
+            Self::DuplicatePeer => "peer duplicado",
+            Self::Internal => "erro interno do servidor",
+        };
+        f.write_str(text)
+    }
+}
+
+/// Envelope cifrado de um payload de sinalização.
+///
+/// O conteúdo é opaco para o servidor Rendezvous: apenas os clientes,
+/// que possuem o room secret, podem cifrar e decifrar.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncryptedSignal {
+    pub nonce: Vec<u8>,
+    pub sealed: Vec<u8>,
+}
+
 /// Envelopes do WebSocket do Rendezvous. O servidor roteia `payload` sem
 /// inspecionar mídia (não existe mídia aqui) nem manter histórico.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -230,7 +304,7 @@ pub enum ClientMessage {
     },
     Relay {
         to: Option<PeerId>,
-        payload: SignalPayload,
+        payload: EncryptedSignal,
     },
     Leave,
 }
@@ -239,6 +313,11 @@ pub enum ClientMessage {
 pub enum ServerMessage {
     Registered {
         peers: Vec<PeerId>,
+    },
+    /// Entrega ao cliente a lista de servidores ICE (STUN + credenciais TURN
+    /// temporárias quando disponíveis).
+    IceConfig {
+        ice_servers: Vec<IceServer>,
     },
     PeerJoined {
         peer_id: PeerId,
@@ -249,9 +328,10 @@ pub enum ServerMessage {
     },
     Relay {
         from: PeerId,
-        payload: SignalPayload,
+        payload: EncryptedSignal,
     },
     Error {
+        code: ErrorCode,
         message: String,
     },
 }

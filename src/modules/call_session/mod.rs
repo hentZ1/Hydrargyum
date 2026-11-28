@@ -8,6 +8,7 @@ pub mod host;
 pub mod membership;
 
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -17,11 +18,17 @@ use tokio::time::{Instant, MissedTickBehavior, interval};
 
 use crate::modules::audio_dsp::jitter_buffer::{AudioReceiverHandle, make_audio_packet};
 use crate::modules::protocol::{
-    ControlMessage, ParticipantId, PeerId, RejectReason, RosterSnapshot, SignalPayload,
+    ControlMessage, Invite, InviteError, ParticipantId, PeerId, RejectReason, RosterSnapshot,
+    SignalPayload, TLS_FINGERPRINT_LEN, derive_room_id,
 };
-use crate::modules::signaling::{SignalingClient, SignalingError, SignalingEvent, wait_registered};
+use crate::modules::signaling::tls::{generate_host_tls, host_from_rendezvous_url};
+use crate::modules::signaling::{
+    RendezvousConfig, RendezvousServer, SignalingClient, SignalingError, SignalingEvent,
+    wait_registered,
+};
 use crate::modules::webrtc_transport::{
     MeshTransport, OutboundSignal, TransportConfig, TransportError, TransportEvent,
+    crypto::RoomSecret,
 };
 
 pub use audio_bridge::AudioBridge;
@@ -34,32 +41,142 @@ const CLAIM_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const SHUTDOWN_FLUSH: Duration = Duration::from_millis(150);
 const MAX_PENDING_SIGNALS: usize = 64;
 
+/// Timeout para a conexão ICE ser estabelecida com um peer.
+/// Se excedido sem que a conexão fique `Connected`, a chamada para esse peer
+/// falha com `TransportError::IceTimeout`.
+const ICE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Endereço local usado pelo host para falar com seu próprio Rendezvous.
+/// Um bind em `0.0.0.0`/`[::]` não é um destino conectável nem uma URL válida;
+/// o servidor escuta em todas as interfaces, então o loopback sempre funciona.
+fn local_wss_url(addr: SocketAddr) -> String {
+    let ip = match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    format!("wss://{}", SocketAddr::new(ip, addr.port()))
+}
+
+/// Intenção do participante. O papel (host vs. convidado) vem do fluxo, nunca
+/// de uma escolha manual na interface.
+#[derive(Clone, Debug)]
+pub enum SessionIntent {
+    /// Sem convite: gera/usa um `RoomSecret` novo e coordena a sala.
+    Create,
+    /// Com convite: entra na sala do convite e nunca assume a coordenação.
+    Join { invite: Invite },
+}
+
+/// Rendezvous iniciado pelo próprio host da chamada.
+#[derive(Clone, Debug)]
+pub struct EmbeddedServerConfig {
+    /// Endereço TCP local onde o servidor embutido escuta.
+    pub bind: String,
+    /// URL anunciada no convite. Precisa ser `wss://` em release; em debug,
+    /// `ws://` é aceito apenas para loopback/LAN.
+    pub advertise_url: String,
+}
+
 /// Configuração de uma sessão de chamada.
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
+    /// URL do Rendezvous público (`wss://...`). Vazio quando o host inicia o
+    /// próprio servidor embutido.
     pub rendezvous_url: String,
+    /// Endereço efetivo do Rendezvous embutido (preenchido automaticamente
+    /// quando este peer inicia um servidor embutido).
+    pub rendezvous_addr: Option<String>,
+    /// Quando preenchido, o host sobe um Rendezvous TLS e anuncia
+    /// `advertise_url` no convite, em vez de depender de um servidor externo.
+    pub embedded_server: Option<EmbeddedServerConfig>,
+    /// Impressão digital do certificado TLS do host: gerada por quem cria a
+    /// sala e lida do convite por quem entra. Fixa a confiança no convite.
+    pub tls_fingerprint: Option<[u8; TLS_FINGERPRINT_LEN]>,
+    /// Identificador opaco da sala. Derivado do `RoomSecret` quando vazio.
     pub room: String,
     pub display_name: String,
     pub enable_audio: bool,
     pub transport: TransportConfig,
     pub signaling_timeout: Duration,
     pub join_timeout: Duration,
-    /// Permite `ws://` apenas nos testes de integração com Rendezvous local.
+    /// Segredo da sala usado para cifrar os payloads de sinalização.
+    /// Gerado automaticamente em `Create`; substituído pelo convite em `Join`.
+    pub room_secret: RoomSecret,
+    /// Permite `ws://` apenas no modo LAN e nos testes de integração locais.
     #[doc(hidden)]
     pub allow_insecure_transport: bool,
+    pub intent: SessionIntent,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             rendezvous_url: String::new(),
-            room: "geral".to_owned(),
+            rendezvous_addr: None,
+            embedded_server: None,
+            tls_fingerprint: None,
+            room: String::new(),
             display_name: "Hydrargyum".to_owned(),
             enable_audio: true,
             transport: TransportConfig::default(),
             signaling_timeout: Duration::from_secs(5),
             join_timeout: Duration::from_secs(20),
+            room_secret: RoomSecret::generate(32).expect("geração de room secret"),
             allow_insecure_transport: false,
+            intent: SessionIntent::Create,
+        }
+    }
+}
+
+impl SessionConfig {
+    /// Configuração para entrar com um convite já validado.
+    pub fn join(invite: Invite, display_name: String, enable_audio: bool) -> Self {
+        Self {
+            intent: SessionIntent::Join { invite },
+            display_name,
+            enable_audio,
+            ..Self::default()
+        }
+    }
+
+    /// Configuração para entrar com o texto único de um convite.
+    pub fn join_from_invite(
+        text: &str,
+        display_name: String,
+        enable_audio: bool,
+    ) -> Result<Self, InviteError> {
+        Ok(Self::join(Invite::parse(text)?, display_name, enable_audio))
+    }
+
+    /// Configuração para criar uma sala nova com o Rendezvous público.
+    pub fn create(rendezvous_url: String, display_name: String, enable_audio: bool) -> Self {
+        Self {
+            rendezvous_url,
+            display_name,
+            enable_audio,
+            ..Self::default()
+        }
+    }
+
+    /// Configuração para criar uma sala com Rendezvous iniciado pelo host.
+    ///
+    /// O servidor escuta em `bind` com TLS autoassinado; o convite carrega
+    /// `advertise_url` e a impressão digital do certificado, sem proxy/túnel.
+    pub fn create_hosted(
+        bind: String,
+        advertise_url: String,
+        display_name: String,
+        enable_audio: bool,
+    ) -> Self {
+        Self {
+            embedded_server: Some(EmbeddedServerConfig {
+                bind,
+                advertise_url,
+            }),
+            display_name,
+            enable_audio,
+            ..Self::default()
         }
     }
 }
@@ -113,6 +230,15 @@ pub enum SessionError {
 
     #[error("o peer local foi removido da sala")]
     RemovedFromRoom,
+
+    #[error("chamada não está mais ativa")]
+    CallNotActive,
+
+    #[error("convite inválido: {0}")]
+    InvalidInvite(#[from] InviteError),
+
+    #[error("rendezvous embutido: {0}")]
+    Rendezvous(String),
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +265,8 @@ pub struct CallSession {
     audio: audio_bridge::AudioBridge,
     audio_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
     audio_handle: Option<AudioReceiverHandle>,
+    /// Mantém o Rendezvous embutido vivo enquanto a sessão existir (host).
+    _rendezvous_server: Option<RendezvousServer>,
     join_state: JoinState,
     shutdown_rx: watch::Receiver<bool>,
     shutdown_requested: bool,
@@ -150,30 +278,125 @@ pub struct CallSession {
 impl CallSession {
     /// Conecta ao Rendezvous, registra a sala e inicia a sessão.
     ///
-    /// Se a sala estiver vazia, este peer se torna host imediatamente. Caso
-    /// contrário, envia `JoinRequest` e aguarda a decisão do host no loop de
-    /// eventos.
-    pub async fn connect(config: SessionConfig) -> Result<(Self, ShutdownHandle), SessionError> {
+    /// Sem convite (`Create`), este peer coordena a sala. Com convite (`Join`),
+    /// ele nunca vira host: se a sala estiver vazia, a chamada é considerada
+    /// encerrada e a conexão é descartada.
+    pub async fn connect(
+        mut config: SessionConfig,
+    ) -> Result<(Self, ShutdownHandle), SessionError> {
         let peer_id = PeerId::new();
-        let (signaling, mut signaling_rx) = if config.allow_insecure_transport {
-            SignalingClient::connect_insecure(
-                &config.rendezvous_url,
+        let intent = config.intent.clone();
+        let mut rendezvous_server: Option<RendezvousServer> = None;
+
+        match intent {
+            SessionIntent::Create => {
+                if let Some(embedded) = config.embedded_server.clone() {
+                    // O host publica o próprio sinalizador com TLS autoassinado;
+                    // o convite leva a URL anunciada e a impressão digital.
+                    let host =
+                        host_from_rendezvous_url(&embedded.advertise_url).ok_or_else(|| {
+                            SessionError::Rendezvous("URL do host inválida".to_owned())
+                        })?;
+                    let tls = generate_host_tls(&host)
+                        .map_err(|error| SessionError::Rendezvous(format!("{error}")))?;
+                    // O servidor do host herda as variáveis de TURN/limites do
+                    // Rendezvous standalone; o bind é sempre o escolhido aqui.
+                    let mut server_config = RendezvousConfig::load(None)
+                        .map_err(|error| SessionError::Rendezvous(format!("{error}")))?;
+                    server_config.bind = embedded.bind.parse().map_err(|_| {
+                        SessionError::Rendezvous("HYDRARGYUM_HOST_BIND inválido".to_owned())
+                    })?;
+                    let (server, addr) =
+                        RendezvousServer::bind_tls_with_config(&embedded.bind, &tls, server_config)
+                            .await
+                            .map_err(|error| SessionError::Rendezvous(format!("{error}")))?;
+                    config.rendezvous_addr = Some(local_wss_url(addr));
+                    config.tls_fingerprint = Some(tls.fingerprint);
+                    config.allow_insecure_transport = false;
+                    rendezvous_server = Some(server);
+                } else if config.rendezvous_url.is_empty() {
+                    // Modo LAN secundário: só o criador sobe um Rendezvous efêmero.
+                    let (server, addr) = RendezvousServer::bind("127.0.0.1:0")
+                        .await
+                        .map_err(|error| SessionError::Rendezvous(format!("{error}")))?;
+                    config.rendezvous_addr = Some(format!("ws://{addr}"));
+                    config.allow_insecure_transport = true;
+                    rendezvous_server = Some(server);
+                }
+            }
+            SessionIntent::Join { invite } => {
+                config.rendezvous_url = invite.rendezvous_url;
+                config.room_secret = invite.room_secret;
+                config.tls_fingerprint = invite.tls_fingerprint;
+                config.allow_insecure_transport =
+                    config.rendezvous_url.starts_with("ws://") && config.tls_fingerprint.is_none();
+            }
+        }
+
+        let is_join = matches!(config.intent, SessionIntent::Join { .. });
+        // Quem entra com convite sempre usa o id derivado do segredo recebido;
+        // um `room` externo não pode redirecionar o convidado para outra sala.
+        if is_join || config.room.is_empty() {
+            config.room = derive_room_id(&config.room_secret);
+        }
+
+        // No modo hospedado, o endereço local do servidor embutido tem
+        // precedência sobre qualquer URL pública configurada.
+        let rendezvous_url = config
+            .rendezvous_addr
+            .clone()
+            .or_else(|| (!config.rendezvous_url.is_empty()).then(|| config.rendezvous_url.clone()))
+            .unwrap_or_default();
+
+        let (signaling, mut signaling_rx) = if let Some(fingerprint) = config.tls_fingerprint {
+            SignalingClient::connect_pinned(
+                &rendezvous_url,
                 &config.room,
                 peer_id,
                 &config.display_name,
+                &config.room_secret,
+                &fingerprint,
+            )
+            .await?
+        } else if config.allow_insecure_transport || rendezvous_url.starts_with("ws://") {
+            SignalingClient::connect_insecure(
+                &rendezvous_url,
+                &config.room,
+                peer_id,
+                &config.display_name,
+                &config.room_secret,
             )
             .await?
         } else {
             SignalingClient::connect(
-                &config.rendezvous_url,
+                &rendezvous_url,
                 &config.room,
                 peer_id,
                 &config.display_name,
+                &config.room_secret,
             )
             .await?
         };
 
-        let existing = wait_registered(&mut signaling_rx, config.signaling_timeout).await?;
+        let existing = match wait_registered(&mut signaling_rx, config.signaling_timeout).await {
+            Ok(peers) => peers,
+            // O Rendezvous também limita a sala por DoS. Para a aplicação, a
+            // falha tem o mesmo significado da rejeição feita pelo host.
+            Err(SignalingError::RoomFull) => {
+                return Err(SessionError::JoinRejected(RejectReason::RoomFull));
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        // Quem chega com convite nunca assume a sala: se todos saíram, a
+        // chamada acabou, mesmo que o TTL do Rendezvous ainda não tenha
+        // removido a sala vazia.
+        if is_join && existing.is_empty() {
+            drop(signaling);
+            drop(signaling_rx);
+            drop(rendezvous_server);
+            return Err(SessionError::CallNotActive);
+        }
 
         let (audio, audio_rx) = if config.enable_audio {
             let (audio, rx) = audio_bridge::AudioBridge::start()?;
@@ -193,7 +416,7 @@ impl CallSession {
                 JoinState::Admitted,
             )
         } else {
-            signaling.broadcast(SignalPayload::JoinRequest {
+            signaling.broadcast(&SignalPayload::JoinRequest {
                 peer_id,
                 display_name: config.display_name.clone(),
             })?;
@@ -242,6 +465,7 @@ impl CallSession {
             status_tx,
             last_claim_attempt: None,
             pending_webrtc_signals: Vec::new(),
+            _rendezvous_server: rendezvous_server,
         };
 
         Ok((session, ShutdownHandle { tx: shutdown_tx }))
@@ -249,6 +473,33 @@ impl CallSession {
 
     pub fn peer_id(&self) -> PeerId {
         self.peer_id
+    }
+
+    /// Convite copiável desta chamada. No modo hospedado, usa a URL anunciada
+    /// pelo host; no modo público, a URL do Rendezvous externo. O modo LAN com
+    /// servidor efêmero não tem convite compartilhável.
+    pub fn invite(&self) -> Result<Invite, SessionError> {
+        let url = self
+            .config
+            .embedded_server
+            .as_ref()
+            .map(|embedded| embedded.advertise_url.clone())
+            .filter(|url| !url.is_empty())
+            .or_else(|| {
+                (!self.config.rendezvous_url.is_empty()).then(|| self.config.rendezvous_url.clone())
+            })
+            .ok_or_else(|| {
+                SessionError::Rendezvous(
+                    "convite disponível apenas com URL pública configurada".to_owned(),
+                )
+            })?;
+
+        let secret = self.config.room_secret.clone();
+        if let Some(fingerprint) = self.config.tls_fingerprint {
+            Ok(Invite::new_pinned(url, secret, fingerprint)?)
+        } else {
+            Ok(Invite::new(url, secret)?)
+        }
     }
 
     pub fn status_receiver(&self) -> watch::Receiver<SessionStatus> {
@@ -316,7 +567,7 @@ impl CallSession {
                 outbound = self.outbound_rx.recv() => {
                     match outbound {
                         Some(outbound) => {
-                            self.signaling.relay(Some(outbound.to), outbound.payload)?;
+                            self.signaling.relay(Some(outbound.to), &outbound.payload)?;
                         }
                         None => return Ok(()),
                     }
@@ -343,6 +594,16 @@ impl CallSession {
     async fn on_signaling(&mut self, event: SignalingEvent) -> Result<(), SessionError> {
         match event {
             SignalingEvent::Registered { .. } => {}
+            SignalingEvent::IceConfig { ice_servers } => {
+                self.config.transport.ice_servers = ice_servers
+                    .into_iter()
+                    .map(|server| server.into_rtc())
+                    .collect();
+                log::debug!(
+                    "IceConfig recebido: {} servidor(es) ICE",
+                    self.config.transport.ice_servers.len()
+                );
+            }
             SignalingEvent::PeerJoined {
                 peer_id,
                 display_name,
@@ -390,6 +651,10 @@ impl CallSession {
                     }
                 }
                 self.on_membership_signal(from, payload).await?;
+            }
+            SignalingEvent::Error { code, message } => {
+                log::warn!("rendezvous: {code}: {message}");
+                return Err(SessionError::SignalingClosed(message));
             }
             SignalingEvent::Closed { reason } => {
                 return Err(SessionError::SignalingClosed(reason));
@@ -504,7 +769,8 @@ impl CallSession {
             }
             SignalPayload::Offer { .. }
             | SignalPayload::Answer { .. }
-            | SignalPayload::IceCandidate { .. } => {}
+            | SignalPayload::IceCandidate { .. }
+            | SignalPayload::IceCandidates { .. } => {}
         }
         Ok(())
     }
@@ -518,7 +784,7 @@ impl CallSession {
             Ok(Admission::Existing(member, roster)) => {
                 self.signaling.relay(
                     Some(peer_id),
-                    SignalPayload::JoinAccepted {
+                    &SignalPayload::JoinAccepted {
                         self_participant_id: member.participant_id,
                         roster,
                     },
@@ -528,12 +794,12 @@ impl CallSession {
                 self.liveness.seed(peer_id, Instant::now());
                 self.signaling.relay(
                     Some(peer_id),
-                    SignalPayload::JoinAccepted {
+                    &SignalPayload::JoinAccepted {
                         self_participant_id: member.participant_id,
                         roster: roster.clone(),
                     },
                 )?;
-                self.signaling.broadcast(SignalPayload::RosterUpdate {
+                self.signaling.broadcast(&SignalPayload::RosterUpdate {
                     roster: roster.clone(),
                 })?;
 
@@ -551,7 +817,7 @@ impl CallSession {
                 log::info!("peer {peer_id} rejeitado: sala cheia");
                 self.signaling.relay(
                     Some(peer_id),
-                    SignalPayload::JoinRejected {
+                    &SignalPayload::JoinRejected {
                         reason: RejectReason::RoomFull,
                     },
                 )?;
@@ -604,7 +870,14 @@ impl CallSession {
         match event {
             TransportEvent::LocalIceCandidate { peer_id, candidate } => {
                 self.signaling
-                    .relay(Some(peer_id), SignalPayload::IceCandidate { candidate })?;
+                    .relay(Some(peer_id), &SignalPayload::IceCandidate { candidate })?;
+            }
+            TransportEvent::IceGatheringDone {
+                peer_id,
+                candidates,
+            } => {
+                self.signaling
+                    .relay(Some(peer_id), &SignalPayload::IceCandidates { candidates })?;
             }
             TransportEvent::InboundRtp { peer_id, packet } => {
                 let Some(participant_id) = self.membership.participant_of(peer_id) else {
@@ -809,7 +1082,7 @@ impl CallSession {
             if let Some(roster) = self.membership.remove_as_host(peer_id) {
                 self.audio_leave(member.participant_id);
                 self.mesh.remove_peer(peer_id).await;
-                self.signaling.broadcast(SignalPayload::RosterUpdate {
+                self.signaling.broadcast(&SignalPayload::RosterUpdate {
                     roster: roster.clone(),
                 })?;
                 self.mesh
@@ -893,7 +1166,7 @@ impl CallSession {
             "assumindo como host no epoch {} após falha do host {host_id}",
             snapshot.epoch
         );
-        self.signaling.broadcast(SignalPayload::HostClaim {
+        self.signaling.broadcast(&SignalPayload::HostClaim {
             host_id: self.peer_id,
             epoch: snapshot.epoch,
             roster: snapshot.clone(),
@@ -922,6 +1195,23 @@ impl CallSession {
 
         if !self.membership.admitted() {
             return Ok(());
+        }
+
+        // Timeout de conexão ICE: peers que não conseguiram estabelecer
+        // conexão dentro do prazo falham com IceTimeout.
+        let timed_out = self
+            .mesh
+            .peers_with_connection_timeout(ICE_CONNECTION_TIMEOUT)
+            .await;
+        for peer_id in timed_out {
+            log::warn!(
+                "peer {peer_id}: conexão ICE não estabelecida em {:?}",
+                ICE_CONNECTION_TIMEOUT
+            );
+            return Err(SessionError::Transport(TransportError::IceTimeout {
+                peer_id: peer_id.to_string(),
+                timeout: ICE_CONNECTION_TIMEOUT,
+            }));
         }
 
         let Some(host_id) = self.membership.host_id() else {
@@ -956,7 +1246,7 @@ impl CallSession {
             }
 
             if let Some(roster) = latest {
-                self.signaling.broadcast(SignalPayload::RosterUpdate {
+                self.signaling.broadcast(&SignalPayload::RosterUpdate {
                     roster: roster.clone(),
                 })?;
                 self.mesh
@@ -989,7 +1279,7 @@ impl CallSession {
             return Err(SessionError::JoinTimeout);
         }
         if now >= *next_retry {
-            self.signaling.broadcast(SignalPayload::JoinRequest {
+            self.signaling.broadcast(&SignalPayload::JoinRequest {
                 peer_id: self.peer_id,
                 display_name: self.config.display_name.clone(),
             })?;
@@ -1161,7 +1451,7 @@ impl CallSession {
                         "transferindo host para {} antes de sair",
                         transferred.host_id
                     );
-                    let _ = self.signaling.broadcast(SignalPayload::HostTransfer {
+                    let _ = self.signaling.broadcast(&SignalPayload::HostTransfer {
                         host_id: transferred.host_id,
                         epoch: transferred.epoch,
                         roster: transferred.clone(),
@@ -1207,6 +1497,22 @@ mod tests {
     #[test]
     fn timeout_padrao_do_host_e_maior_que_tres_segundos() {
         assert!(TransportConfig::default().peer_timeout > Duration::from_secs(3));
+    }
+
+    #[test]
+    fn bind_unspecified_usa_loopback_na_url_local() {
+        assert_eq!(
+            local_wss_url("0.0.0.0:9000".parse().unwrap()),
+            "wss://127.0.0.1:9000"
+        );
+        assert_eq!(
+            local_wss_url("[::]:9000".parse().unwrap()),
+            "wss://[::1]:9000"
+        );
+        assert_eq!(
+            local_wss_url("192.168.1.10:9000".parse().unwrap()),
+            "wss://192.168.1.10:9000"
+        );
     }
 
     #[test]

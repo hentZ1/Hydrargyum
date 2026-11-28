@@ -50,7 +50,7 @@ O `libasound2-dev` é necessário porque o pacote Cargo compila a biblioteca de
 ```bash
 git clone https://github.com/SEU_USUARIO/Hydrargyum.git
 cd Hydrargyum
-cargo build --release --bin rendezvous
+cargo build -p hydrargyum --release --bin rendezvous
 
 sudo useradd --system --home /nonexistent --shell /usr/sbin/nologin hydrargyum
 sudo install -m 0755 target/release/rendezvous /usr/local/bin/hydrargyum-rendezvous
@@ -70,6 +70,32 @@ O WebSocket não responde a HTTP comum. `curl` pode terminar com
 `Empty reply from server`; isso já mostra que a porta está aceitando conexões.
 Confirme também com `ss -ltnp | grep 9000`. O importante é o Caddy conseguir
 encaminhar o upgrade.
+
+### Configuração do Rendezvous
+
+O binário aplica a configuração nesta ordem: padrões → arquivo JSON (`--config`)
+→ variáveis de ambiente → flags de CLI. Por padrão ele escuta em
+`127.0.0.1:9000` e não registro IPs nem segredos em log.
+
+```bash
+# Exemplo de arquivo: /etc/hydrargyum/rendezvous.json
+# {
+#   "bind": "127.0.0.1:9000",
+#   "max_rooms_per_ip": 30,
+#   "max_connections_per_minute": 120,
+#   "room_ttl": 120,
+#   "ping_interval": 25,
+#   "pong_misses": 2
+# }
+hydrargyum-rendezvous --config /etc/hydrargyum/rendezvous.json
+```
+
+Variáveis disponíveis: `HYDRARGYUM_BIND`, `HYDRARGYUM_TRUSTED_PROXIES`,
+`HYDRARGYUM_MAX_ROOMS_PER_IP`, `HYDRARGYUM_MAX_CONNECTIONS_PER_MINUTE`,
+`HYDRARGYUM_ROOM_TTL_SECONDS`, `HYDRARGYUM_PING_INTERVAL_SECONDS`,
+`HYDRARGYUM_PONG_MISSES`, `HYDRARGYUM_TURN_URL` e `HYDRARGYUM_TURN_SECRET`.
+Salas só expiram quando estão vazias; peers que param de responder aos pings
+são desconectados.
 
 ## 3. Publicar o Rendezvous com TLS (Caddy)
 
@@ -99,6 +125,12 @@ rendezvous.example.com {
 	reverse_proxy 127.0.0.1:9000
 }
 ```
+
+O Caddy 2 já substitui `X-Forwarded-For` pelo IP do cliente imediato, então não
+é preciso `trusted_proxies` nesta topologia. Se houver outro proxy na frente,
+configure `trusted_proxies` no Caddy e liste esse proxy em
+`HYDRARGYUM_TRUSTED_PROXIES`; o Rendezvous ignora o cabeçalho de proxies que
+não estão nessa lista.
 
 Valide e recarregue:
 
@@ -175,16 +207,42 @@ porta 9000: o Rendezvous deve ficar acessível apenas pelo Caddy local.
 
 ## 5. Configurar o cliente
 
-Na interface Tauri, preencha:
+Antes de abrir a interface, configure a URL pública do Rendezvous:
 
-| Campo | Exemplo |
-|---|---|
-| Servidor Rendezvous | `wss://rendezvous.example.com` |
-| Sala | `reuniao-...` (use um nome difícil de adivinhar) |
-| Nome | `Alice` |
-| URL do TURN | `turn:turn.example.com:3478?transport=udp` |
-| Usuário TURN | `hydrargyum` |
-| Senha TURN | a mesma senha do coturn |
+```bash
+HYDRARGYUM_RENDEZVOUS_URL='wss://rendezvous.example.com' cargo run
+```
+
+Na interface Tauri:
+
+- **Host:** preencha o Nome e clique em **Criar chamada**, depois em **Copiar convite**;
+- **Convidados:** cole o texto `hydrargyum://...` em **Colar convite** e clique em **Entrar com convite**.
+
+A sala e o segredo são gerados pelo host e trafegam apenas dentro do convite.
+O TURN é configurado no servidor (`HYDRARGYUM_TURN_URL` e
+`HYDRARGYUM_TURN_SECRET`) e entregue aos clientes junto com a configuração de
+ICE; a interface não pede URL, usuário ou senha do TURN.
+
+Para que o sinalizador parta da própria máquina do host, use
+`HYDRARGYUM_ADVERTISE_URL` no lugar de `HYDRARGYUM_RENDEZVOUS_URL`. Nesse modo o
+app sobe o Rendezvous localmente (padrão `0.0.0.0:9000`, ajustável por
+`HYDRARGYUM_HOST_BIND`) com **TLS autoassinado gerado a cada chamada**. A
+impressão digital do certificado vai no convite (formato v2) e o convidado confia
+apenas nela — não há CA, domínio ou proxy externo na sinalização.
+
+```bash
+HYDRARGYUM_ADVERTISE_URL='wss://host.exemplo.com' cargo run
+```
+
+O servidor embutido também lê `HYDRARGYUM_TURN_URL` e
+`HYDRARGYUM_TURN_SECRET`, se definidos, e entrega as credenciais aos clientes.
+
+Sem configurar nada, em debug o app anuncia o IP da LAN (`wss://IP:9000`). A URL
+anunciada precisa chegar até a máquina do host; use encaminhamento de porta ou
+um túnel TCP transparente. O Caddyfile com `reverse_proxy` deste guia **não**
+serve nesse modo: ele termina TLS com outro certificado e a fixação falha.
+
+O convidado só precisa do texto `hydrargyum://...`.
 
 Alternativas de transporte TURN:
 
@@ -194,7 +252,7 @@ Alternativas de transporte TURN:
 Pela CLI:
 
 ```bash
-HYDRARGYUM_TURN_PASSWORD='SUA_SENHA' cargo run --release --bin hydrargyum -- \
+HYDRARGYUM_TURN_PASSWORD='SUA_SENHA' cargo run -p hydrargyum --release --bin hydrargyum -- \
   --server wss://rendezvous.example.com \
   --room reuniao-... \
   --name Alice \
@@ -214,7 +272,7 @@ A variável de ambiente evita que a senha apareça na lista de processos. Se usa
 
    ```bash
    HYDRARGYUM_TURN_PASSWORD='SUA_SENHA' RUST_LOG=hydrargyum=debug,rtc_ice=debug \
-     cargo run --bin hydrargyum -- \
+     cargo run -p hydrargyum --bin hydrargyum -- \
      --server wss://rendezvous.example.com \
      --room reuniao-... --name Alice \
      --turn 'turn:turn.example.com:3478?transport=udp' --turn-user hydrargyum

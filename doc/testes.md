@@ -1,6 +1,6 @@
 # Testes
 
-A suíte é dividida entre testes de lógica pura, testes de integração de rede, que rodam no CI sem placa de som, e um teste manual de hardware. O comando `cargo test` executa todos os testes de lógica/rede e marca o de hardware como `ignored`.
+A suíte é dividida entre testes de lógica pura, testes de integração de rede, que rodam no CI sem placa de som, e um teste manual de hardware. O comando `cargo test --workspace` executa todos os testes de lógica/rede e marca o de hardware como `ignored`.
 
 ## Matriz atual
 
@@ -15,7 +15,7 @@ A suíte é dividida entre testes de lógica pura, testes de integração de red
 | `tests/mesh_media_tests.rs` | 1 | Não | Pacote Opus atravessa uma `TrackLocalStaticSample` direta |
 | `tests/hardware_tests.rs` | 1 (`ignored`) | Sim | Captura do microfone, contagem de amostras e resposta à voz |
 
-Total padrão do `cargo test`: **40 testes ativos** + 1 ignorado.
+Total padrão do `cargo test --workspace`: **40 testes ativos** + 1 ignorado.
 
 Os quatro testes de `webrtc_transport::config` cobrem TURN válido, rejeição de
 credenciais vazias, `turns:` e a redaction de credenciais no `Debug`. O teste de
@@ -26,22 +26,22 @@ bypass interno usado nos testes de integração.
 
 ```bash
 # Toda a suíte; hardware fica ignored
-cargo test
+cargo test --workspace
 
 # Um arquivo específico
-cargo test --test codec_tests
-cargo test --test neteq_tests
-cargo test --test receiver_tests
-cargo test --test stream_tests
-cargo test --test network_tests
-cargo test --test mesh_media_tests
+cargo test -p hydrargyum --test codec_tests
+cargo test -p hydrargyum --test neteq_tests
+cargo test -p hydrargyum --test receiver_tests
+cargo test -p hydrargyum --test stream_tests
+cargo test -p hydrargyum --test network_tests
+cargo test -p hydrargyum --test mesh_media_tests
 
 # Teste manual de hardware (interativo)
-cargo test --test hardware_tests -- --ignored --nocapture
+cargo test -p hydrargyum --test hardware_tests -- --ignored --nocapture
 
 # Ver a saída dos testes de NetEq ou de rede
-cargo test --test neteq_tests -- --nocapture
-cargo test --test network_tests -- --nocapture
+cargo test -p hydrargyum --test neteq_tests -- --nocapture
+cargo test -p hydrargyum --test network_tests -- --nocapture
 ```
 
 ## Interface Tauri
@@ -51,8 +51,8 @@ pelos testes da biblioteca. Para verificar a ponte Tauri:
 
 ```bash
 npm install
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo check -p hydrargyum-desktop
+cargo clippy -p hydrargyum-desktop --all-targets -- -D warnings
 npm run tauri dev
 ```
 
@@ -63,7 +63,7 @@ preciso um Rendezvous publicado em `wss://` (veja
 1. Abra a interface e informe a URL `wss://`.
 2. Desmarque o áudio e entre na sala.
 3. Inicie um segundo cliente pela CLI com a mesma URL:
-   `cargo run --bin hydrargyum -- --server wss://... --room teste --name Bob --no-audio`.
+   `cargo run -p hydrargyum --bin hydrargyum -- --server wss://... --room teste --name Bob --no-audio`.
 4. Confirme que o painel mostra 2 participantes, 1 link conectado e o host.
 5. Clique em **Sair** e confirme que o status volta para **Desconectado** e que
    o host é transferido para Bob.
@@ -212,7 +212,7 @@ Ele usa `println!` fora do callback; o callback de captura só escreve no ring. 
 Para rodar:
 
 ```bash
-cargo test --test hardware_tests -- --ignored --nocapture
+cargo test -p hydrargyum --test hardware_tests -- --ignored --nocapture
 ```
 
 ## Como adicionar um teste

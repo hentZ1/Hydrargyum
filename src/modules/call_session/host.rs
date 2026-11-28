@@ -1,7 +1,9 @@
-//! Liveness e eleição determinística de host.
+//! Liveness e sucessão de host por fila FIFO.
 //!
-//! Não existe votação: a ordem FIFO `(join_timestamp, peer_id)` é replicada em
-//! todos os peers. A eleição apenas escolhe o menor membro vivo do roster.
+//! Não existe votação: a ordem de entrada na sala `(join_timestamp, peer_id)`
+//! define a fila de sucessão. Quando o host sai ou cai, o próximo membro vivo
+//! da fila assume a coordenação. Isso vale tanto para saída graciosa
+//! (`transfer_away`) quanto para failover por morte repentina (`claim_host`).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -92,8 +94,12 @@ impl Liveness {
     }
 }
 
-/// Escolhe o membro vivo mais antigo, com desempate estável por `PeerId`.
-pub fn elect_oldest(
+/// Retorna o próximo membro vivo da fila de sucessão.
+///
+/// A fila é ordenada por `(join_timestamp, peer_id)` — quem entrou primeiro
+/// está mais próximo de ser host. O `exclude` ignora o host atual (ou outro
+/// peer que não pode assumir).
+pub fn next_in_queue(
     roster: &RosterSnapshot,
     alive: &HashSet<PeerId>,
     exclude: Option<PeerId>,
@@ -102,6 +108,15 @@ pub fn elect_oldest(
         .sorted_members()
         .into_iter()
         .find(|member| Some(member.peer_id) != exclude && alive.contains(&member.peer_id))
+}
+
+/// Alias mantido para compatibilidade com chamadas existentes.
+pub fn elect_oldest(
+    roster: &RosterSnapshot,
+    alive: &HashSet<PeerId>,
+    exclude: Option<PeerId>,
+) -> Option<Member> {
+    next_in_queue(roster, alive, exclude)
 }
 
 #[cfg(test)]

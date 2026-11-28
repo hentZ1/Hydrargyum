@@ -51,6 +51,7 @@ pub struct PeerLink {
     negotiation_id: AtomicU64,
     negotiation_lock: Mutex<()>,
     pending_candidates: Mutex<Vec<RTCIceCandidateInit>>,
+    created_at: Instant,
 }
 
 impl PeerLink {
@@ -76,9 +77,12 @@ impl PeerLink {
         let mut media_engine = TransportConfig::media_engine()?;
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
 
-        let rtc_config = RTCConfigurationBuilder::new()
-            .with_ice_servers(config.ice_servers.clone())
-            .build();
+        let mut rtc_config_builder =
+            RTCConfigurationBuilder::new().with_ice_servers(config.ice_servers.clone());
+        if let Some(policy) = config.ice_transport_policy {
+            rtc_config_builder = rtc_config_builder.with_ice_transport_policy(policy);
+        }
+        let rtc_config = rtc_config_builder.build();
 
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
@@ -135,7 +139,14 @@ impl PeerLink {
             negotiation_id: AtomicU64::new(0),
             negotiation_lock: Mutex::new(()),
             pending_candidates: Mutex::new(Vec::new()),
+            created_at: Instant::now(),
         })
+    }
+
+    /// Retorna `true` se a conexão ainda não foi estabelecida e já excedeu o
+    /// `timeout` desde a criação deste `PeerLink`.
+    pub fn is_connection_timed_out(&self, timeout: Duration) -> bool {
+        !self.is_connected() && self.created_at.elapsed() > timeout
     }
 
     pub fn is_connected(&self) -> bool {
@@ -292,6 +303,9 @@ struct TransportHandler {
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for TransportHandler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        // O rtc 0.21 não emite o sentinela de fim de coleta por conta própria;
+        // acumular os candidatos deixaria a conexão sem nenhum par. Envia cada
+        // candidato assim que é coletado (trickle ICE).
         if event.candidate.address.is_empty() {
             return;
         }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rtc::rtp;
 use tokio::sync::{Mutex, mpsc};
@@ -150,7 +151,9 @@ impl MeshTransport {
                 participant_id,
             } => {
                 self.ensure_peer(from, participant_id).await?;
-                let link = self.link(from).await.ok_or(TransportError::Closed)?;
+                let link = self.link(from).await.ok_or(TransportError::Closed {
+                    contexto: "sem link para o peer".to_owned(),
+                })?;
                 if let Some(answer_sdp) = link.accept_offer(negotiation_id, sdp).await? {
                     let _ = self.outbound_tx.send(OutboundSignal {
                         to: from,
@@ -184,6 +187,19 @@ impl MeshTransport {
                         .entry(from)
                         .or_default()
                         .push(candidate);
+                }
+                Ok(true)
+            }
+            SignalPayload::IceCandidates { candidates } => {
+                if let Some(link) = self.link(from).await {
+                    for candidate in candidates {
+                        link.add_ice_candidate(candidate).await?;
+                    }
+                } else {
+                    let mut pending = self.pending_candidates.lock().await;
+                    for candidate in candidates {
+                        pending.entry(from).or_default().push(candidate);
+                    }
                 }
                 Ok(true)
             }
@@ -240,6 +256,15 @@ impl MeshTransport {
         links
             .iter()
             .filter_map(|(peer_id, link)| link.is_connected().then_some(*peer_id))
+            .collect()
+    }
+
+    /// Retorna os peers cuja conexão excedeu o `timeout` sem ser estabelecida.
+    pub async fn peers_with_connection_timeout(&self, timeout: Duration) -> Vec<PeerId> {
+        let links = self.links.lock().await;
+        links
+            .iter()
+            .filter_map(|(peer_id, link)| link.is_connection_timed_out(timeout).then_some(*peer_id))
             .collect()
     }
 
