@@ -1,21 +1,33 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, connect_async, connect_async_tls_with_config,
-    tungstenite::Message,
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    connect_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
 };
 
 use crate::modules::protocol::{
     ClientMessage, EncryptedSignal, ErrorCode, IceServer, PeerId, ServerMessage, SignalPayload,
-    validate_rendezvous_url as validate_url,
+    TLS_FINGERPRINT_LEN, validate_rendezvous_url as validate_url,
 };
 use crate::modules::webrtc_transport::crypto::{AeadContext, RoomSecret, decrypt, encrypt};
 
 use super::SignalingError;
 use super::tls::pinned_client_config;
-use crate::modules::protocol::TLS_FINGERPRINT_LEN;
+
+/// Timeout para DNS + TCP + TLS + upgrade WebSocket.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Limite para cada escrita no socket, evitando que Pongs fiquem presos atrás
+/// de um relay lento.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_MESSAGE_SIZE: usize = 64 * 1024;
 
 /// Eventos entregues pelo servidor Rendezvous ao restante da aplicação.
 ///
@@ -50,6 +62,26 @@ pub enum SignalingEvent {
     },
 }
 
+/// Resultado do registro, mantido em um canal separado dos eventos. Assim a
+/// espera pelo `Registered` não descarta `IceConfig`/`Relay` que chegam junto.
+#[derive(Clone, Debug)]
+enum RegistrationResult {
+    Registered(Vec<PeerId>),
+    Error(ErrorCode, String),
+    Closed(String),
+}
+
+#[derive(Clone, Debug)]
+struct ConnectParams {
+    url: String,
+    room: String,
+    peer_id: PeerId,
+    display_name: String,
+    room_secret: RoomSecret,
+    allow_insecure: bool,
+    fingerprint: Option<[u8; TLS_FINGERPRINT_LEN]>,
+}
+
 /// Cliente WebSocket do Rendezvous.
 ///
 /// A conexão tem duas tasks: uma escreve comandos e outra lê eventos. A mídia
@@ -58,8 +90,254 @@ pub enum SignalingEvent {
 /// room secret compartilhado apenas entre os clientes.
 pub struct SignalingClient {
     tx: mpsc::UnboundedSender<ClientMessage>,
+    pong_tx: mpsc::UnboundedSender<Vec<u8>>,
+    event_tx: mpsc::UnboundedSender<SignalingEvent>,
     peer_id: PeerId,
     secret: RoomSecret,
+    params: Arc<ConnectParams>,
+    registration_tx: watch::Sender<Option<RegistrationResult>>,
+    registration: watch::Receiver<Option<RegistrationResult>>,
+}
+
+fn websocket_config() -> WebSocketConfig {
+    // O servidor pode responder com um erro logo acima de MAX_MESSAGE_SIZE;
+    // manter a mesma margem evita fechar o socket antes de ler esse erro.
+    let max = 1024 * 1024;
+    WebSocketConfig::default()
+        .max_message_size(Some(max))
+        .max_frame_size(Some(max))
+        .max_write_buffer_size(MAX_MESSAGE_SIZE * 4)
+}
+
+async fn establish(
+    params: &ConnectParams,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, SignalingError> {
+    let url = params.url.trim();
+    validate_url(url, params.allow_insecure)
+        .map_err(|error| SignalingError::InvalidUrl(error.to_string()))?;
+
+    // Valida o room secret cedo, antes de estabelecer a conexão.
+    let _cipher = AeadContext::new(&params.room_secret)?;
+
+    let socket = match params.fingerprint {
+        Some(fingerprint) => {
+            let config = pinned_client_config(&fingerprint).map_err(|error| {
+                SignalingError::Transport(format!("falha na configuração TLS: {error}"))
+            })?;
+            connect_async_tls_with_config(
+                url,
+                Some(websocket_config()),
+                true, // disable_nagle: SDP/ICE são mensagens pequenas e interativas
+                Some(Connector::Rustls(config)),
+            )
+            .await?
+            .0
+        }
+        None => {
+            connect_async_with_config(url, Some(websocket_config()), true)
+                .await?
+                .0
+        }
+    };
+
+    Ok(socket)
+}
+
+fn notify_closed(
+    flag: &AtomicBool,
+    event_tx: &mpsc::UnboundedSender<SignalingEvent>,
+    registration_tx: &watch::Sender<Option<RegistrationResult>>,
+    reason: String,
+) {
+    if !flag.swap(true, Ordering::AcqRel) {
+        let _ = event_tx.send(SignalingEvent::Closed {
+            reason: reason.clone(),
+        });
+        if registration_tx.borrow().is_none() {
+            let _ = registration_tx.send(Some(RegistrationResult::Closed(reason)));
+        }
+    }
+}
+
+fn spawn_writer<S>(
+    mut sink: SplitSink<WebSocketStream<S>, Message>,
+    mut command_rx: mpsc::UnboundedReceiver<ClientMessage>,
+    mut pong_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    event_tx: mpsc::UnboundedSender<SignalingEvent>,
+    registration_tx: watch::Sender<Option<RegistrationResult>>,
+    closed: Arc<AtomicBool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                pong = pong_rx.recv() => {
+                    let Some(pong) = pong else { break };
+                    if tokio::time::timeout(
+                        WRITE_TIMEOUT,
+                        sink.send(Message::Pong(pong.into())),
+                    ).await.is_err() {
+                        break;
+                    }
+                }
+                command = command_rx.recv() => {
+                    let Some(command) = command else { break };
+                    let serialized = match serde_json::to_string(&command) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            log::warn!("sinalização: falha ao serializar comando: {error}");
+                            continue;
+                        }
+                    };
+                    if tokio::time::timeout(
+                        WRITE_TIMEOUT,
+                        sink.send(Message::Text(serialized.into())),
+                    ).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let _ = tokio::time::timeout(WRITE_TIMEOUT, sink.close()).await;
+        notify_closed(
+            &closed,
+            &event_tx,
+            &registration_tx,
+            "canal de escrita encerrado".to_owned(),
+        );
+    });
+}
+
+fn spawn_reader<S>(
+    mut stream: SplitStream<WebSocketStream<S>>,
+    event_tx: mpsc::UnboundedSender<SignalingEvent>,
+    pong_tx: mpsc::UnboundedSender<Vec<u8>>,
+    registration_tx: watch::Sender<Option<RegistrationResult>>,
+    secret: RoomSecret,
+    closed: Arc<AtomicBool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    match serde_json::from_str::<ServerMessage>(&text) {
+                        Ok(ServerMessage::Registered { peers }) => {
+                            if registration_tx.borrow().is_none() {
+                                let _ = registration_tx
+                                    .send(Some(RegistrationResult::Registered(peers.clone())));
+                            }
+                            if event_tx.send(SignalingEvent::Registered { peers }).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(ServerMessage::PeerJoined {
+                            peer_id,
+                            display_name,
+                        }) => {
+                            if event_tx
+                                .send(SignalingEvent::PeerJoined {
+                                    peer_id,
+                                    display_name,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(ServerMessage::PeerLeft { peer_id }) => {
+                            if event_tx.send(SignalingEvent::PeerLeft { peer_id }).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(ServerMessage::Relay { from, payload }) => {
+                            match decrypt(&secret, &payload.nonce, &payload.sealed) {
+                                Ok(json) => match serde_json::from_slice::<SignalPayload>(&json) {
+                                    Ok(signal) => {
+                                        if event_tx
+                                            .send(SignalingEvent::Relay {
+                                                from,
+                                                payload: signal,
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        log::warn!(
+                                            "sinalização: falha ao desserializar payload decifrado: {error}"
+                                        );
+                                    }
+                                },
+                                Err(error) => {
+                                    log::warn!(
+                                        "sinalização: falha ao decifrar relay de {from}: {error}"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(ServerMessage::IceConfig { ice_servers }) => {
+                            if event_tx
+                                .send(SignalingEvent::IceConfig { ice_servers })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(ServerMessage::Error { code, message }) => {
+                            if registration_tx.borrow().is_none() {
+                                let _ = registration_tx.send(Some(RegistrationResult::Error(
+                                    code.clone(),
+                                    message.clone(),
+                                )));
+                            }
+                            if event_tx
+                                .send(SignalingEvent::Error { code, message })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            log::warn!("sinalização: mensagem inválida: {error}");
+                        }
+                    }
+                }
+                Some(Ok(Message::Ping(data))) => {
+                    // O tungstenite responde automaticamente ao Ping quando o
+                    // reader continua sendo pollado; o envio manual entra na
+                    // mesma fila do writer, com prioridade sobre os relays.
+                    let _ = pong_tx.send(data.to_vec());
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    let reason = frame
+                        .map(|frame| frame.reason.to_string())
+                        .unwrap_or_else(|| "conexão fechada pelo servidor".to_owned());
+                    notify_closed(&closed, &event_tx, &registration_tx, reason);
+                    break;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    notify_closed(&closed, &event_tx, &registration_tx, error.to_string());
+                    break;
+                }
+                None => {
+                    notify_closed(
+                        &closed,
+                        &event_tx,
+                        &registration_tx,
+                        "conexão encerrada".to_owned(),
+                    );
+                    break;
+                }
+            }
+        }
+    });
 }
 
 impl SignalingClient {
@@ -90,7 +368,7 @@ impl SignalingClient {
             display_name,
             room_secret,
             false,
-            Some(fingerprint),
+            Some(*fingerprint),
         )
         .await
     }
@@ -116,197 +394,132 @@ impl SignalingClient {
         display_name: &str,
         room_secret: &RoomSecret,
         allow_insecure: bool,
-        fingerprint: Option<&[u8; TLS_FINGERPRINT_LEN]>,
+        fingerprint: Option<[u8; TLS_FINGERPRINT_LEN]>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SignalingEvent>), SignalingError> {
-        let url = url.trim();
-        validate_rendezvous_url(url, allow_insecure)?;
-
-        // Valida o room secret cedo, antes de estabelecer a conexão.
-        let _cipher = AeadContext::new(room_secret)?;
-
-        let socket = match fingerprint {
-            Some(fingerprint) => {
-                let config = pinned_client_config(fingerprint).map_err(|_| {
-                    SignalingError::Transport("falha na configuração TLS".to_owned())
-                })?;
-                let (socket, _) = connect_async_tls_with_config(
-                    url,
-                    None,
-                    false,
-                    Some(Connector::Rustls(config)),
-                )
-                .await?;
-                socket
-            }
-            None => connect_async(url).await?.0,
-        };
-        let (mut sink, mut stream) = socket.split();
-
-        let register = ClientMessage::Register {
+        let params = Arc::new(ConnectParams {
+            url: url.trim().to_owned(),
             room: room.to_owned(),
             peer_id,
             display_name: display_name.to_owned(),
-        };
-        sink.send(Message::Text(serde_json::to_string(&register)?.into()))
-            .await?;
+            room_secret: room_secret.clone(),
+            allow_insecure,
+            fingerprint,
+        });
 
-        let (command_tx, mut command_rx) = mpsc::unbounded_channel::<ClientMessage>();
-        let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let socket = tokio::time::timeout(CONNECT_TIMEOUT, establish(&params))
+            .await
+            .map_err(|_| SignalingError::Timeout)??;
+
+        let (command_tx, command_rx) = mpsc::unbounded_channel::<ClientMessage>();
+        let (pong_tx, pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (event_tx, event_rx) = mpsc::unbounded_channel::<SignalingEvent>();
+        let (registration_tx, registration) = watch::channel(None);
 
-        let secret = room_secret.clone();
+        let (sink, stream) = socket.split();
+        let closed = Arc::new(AtomicBool::new(false));
+        spawn_writer(
+            sink,
+            command_rx,
+            pong_rx,
+            event_tx.clone(),
+            registration_tx.clone(),
+            Arc::clone(&closed),
+        );
+        spawn_reader(
+            stream,
+            event_tx.clone(),
+            pong_tx.clone(),
+            registration_tx.clone(),
+            room_secret.clone(),
+            closed,
+        );
 
-        tokio::spawn(async move {
+        let client = Self {
+            tx: command_tx,
+            pong_tx,
+            event_tx,
+            peer_id,
+            secret: room_secret.clone(),
+            params,
+            registration_tx,
+            registration,
+        };
+        client.send_register()?;
+
+        Ok((client, event_rx))
+    }
+
+    fn send_register(&self) -> Result<(), SignalingError> {
+        self.tx
+            .send(ClientMessage::Register {
+                room: self.params.room.clone(),
+                peer_id: self.params.peer_id,
+                display_name: self.params.display_name.clone(),
+            })
+            .map_err(|_| SignalingError::Closed)
+    }
+
+    /// Reconecta ao Rendezvous após uma queda, preservando o mesmo canal de
+    /// eventos e aguardando o novo registro.
+    pub async fn reconnect(&mut self, timeout: Duration) -> Result<Vec<PeerId>, SignalingError> {
+        self.registration_tx.send_replace(None);
+        let socket = tokio::time::timeout(timeout, establish(&self.params))
+            .await
+            .map_err(|_| SignalingError::Timeout)??;
+
+        let (command_tx, command_rx) = mpsc::unbounded_channel::<ClientMessage>();
+        let (pong_tx, pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (sink, stream) = socket.split();
+        let closed = Arc::new(AtomicBool::new(false));
+        spawn_writer(
+            sink,
+            command_rx,
+            pong_rx,
+            self.event_tx.clone(),
+            self.registration_tx.clone(),
+            Arc::clone(&closed),
+        );
+        spawn_reader(
+            stream,
+            self.event_tx.clone(),
+            pong_tx.clone(),
+            self.registration_tx.clone(),
+            self.secret.clone(),
+            closed,
+        );
+        self.tx = command_tx;
+        self.pong_tx = pong_tx;
+        self.send_register()?;
+        self.wait_registered(timeout).await
+    }
+
+    /// Aguarda o registro com um único deadline, sem consumir os eventos.
+    pub async fn wait_registered(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<PeerId>, SignalingError> {
+        let mut registration = self.registration.clone();
+        let outcome = tokio::time::timeout(timeout, async {
             loop {
-                tokio::select! {
-                    command = command_rx.recv() => {
-                        let Some(command) = command else { break; };
-                        let serialized = match serde_json::to_string(&command) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                log::warn!("sinalização: falha ao serializar comando: {error}");
-                                continue;
-                            }
-                        };
-
-                        if sink.send(Message::Text(serialized.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    pong = pong_rx.recv() => {
-                        let Some(pong) = pong else { break; };
-                        if sink.send(Message::Pong(pong.into())).await.is_err() {
-                            break;
-                        }
-                    }
+                if let Some(result) = registration.borrow_and_update().clone() {
+                    return result;
+                }
+                if registration.changed().await.is_err() {
+                    return RegistrationResult::Closed("canal de registro encerrado".to_owned());
                 }
             }
+        })
+        .await
+        .map_err(|_| SignalingError::Timeout)?;
 
-            let _ = sink.close().await;
-        });
-
-        let event_tx_closed = event_tx;
-        let secret_for_read = secret.clone();
-        tokio::spawn(async move {
-            loop {
-                match stream.next().await {
-                    Some(Ok(Message::Text(text))) => {
-                        match serde_json::from_str::<ServerMessage>(&text) {
-                            Ok(ServerMessage::Registered { peers }) => {
-                                if event_tx_closed
-                                    .send(SignalingEvent::Registered { peers })
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(ServerMessage::PeerJoined {
-                                peer_id,
-                                display_name,
-                            }) => {
-                                if event_tx_closed
-                                    .send(SignalingEvent::PeerJoined {
-                                        peer_id,
-                                        display_name,
-                                    })
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(ServerMessage::PeerLeft { peer_id }) => {
-                                if event_tx_closed
-                                    .send(SignalingEvent::PeerLeft { peer_id })
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(ServerMessage::Relay { from, payload }) => {
-                                match decrypt(&secret_for_read, &payload.nonce, &payload.sealed) {
-                                    Ok(json) => {
-                                        match serde_json::from_slice::<SignalPayload>(&json) {
-                                            Ok(signal) => {
-                                                if event_tx_closed
-                                                    .send(SignalingEvent::Relay {
-                                                        from,
-                                                        payload: signal,
-                                                    })
-                                                    .is_err()
-                                                {
-                                                    break;
-                                                }
-                                            }
-                                            Err(error) => {
-                                                log::warn!(
-                                                    "sinalização: falha ao desserializar payload decifrado: {error}"
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        log::warn!(
-                                            "sinalização: falha ao decifrar relay de {from}: {error}"
-                                        );
-                                    }
-                                }
-                            }
-                            Ok(ServerMessage::IceConfig { ice_servers }) => {
-                                if event_tx_closed
-                                    .send(SignalingEvent::IceConfig { ice_servers })
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(ServerMessage::Error { code, message }) => {
-                                if event_tx_closed
-                                    .send(SignalingEvent::Error { code, message })
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(error) => {
-                                log::warn!("sinalização: mensagem inválida: {error}");
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Ping(data))) => {
-                        let _ = pong_tx.send(data.to_vec());
-                    }
-                    Some(Ok(Message::Close(frame))) => {
-                        let reason = frame
-                            .map(|frame| frame.reason.to_string())
-                            .unwrap_or_else(|| "conexão fechada pelo servidor".to_owned());
-                        let _ = event_tx_closed.send(SignalingEvent::Closed { reason });
-                        break;
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => {
-                        let _ = event_tx_closed.send(SignalingEvent::Closed {
-                            reason: error.to_string(),
-                        });
-                        break;
-                    }
-                    None => {
-                        let _ = event_tx_closed.send(SignalingEvent::Closed {
-                            reason: "conexão encerrada".to_owned(),
-                        });
-                        break;
-                    }
-                }
-            }
-        });
-
-        Ok((
-            Self {
-                tx: command_tx,
-                peer_id,
-                secret,
-            },
-            event_rx,
-        ))
+        match outcome {
+            RegistrationResult::Registered(peers) => Ok(peers),
+            RegistrationResult::Error(ErrorCode::RoomFull, _) => Err(SignalingError::RoomFull),
+            RegistrationResult::Error(code, message) => Err(SignalingError::Transport(format!(
+                "rendezvous: {code:?}: {message}"
+            ))),
+            RegistrationResult::Closed(reason) => Err(SignalingError::Transport(reason)),
+        }
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -338,46 +551,45 @@ impl SignalingClient {
     }
 }
 
-/// Aguarda a confirmação de registro sem consumir o receiver de eventos.
+/// Compatibilidade com chamadores que só possuem o canal de eventos.
+///
+/// Novos chamadores devem usar `SignalingClient::wait_registered`, que não
+/// consome nenhum evento e reporta erros tipados do servidor.
 pub async fn wait_registered(
     events: &mut mpsc::UnboundedReceiver<SignalingEvent>,
     timeout: Duration,
 ) -> Result<Vec<PeerId>, SignalingError> {
-    while let Ok(Some(event)) = tokio::time::timeout(timeout, events.recv()).await {
-        match event {
-            SignalingEvent::Registered { peers } => return Ok(peers),
-            SignalingEvent::Error {
-                code: ErrorCode::RoomFull,
-                ..
-            } => return Err(SignalingError::RoomFull),
-            SignalingEvent::Closed { reason } => {
-                return Err(SignalingError::Transport(reason));
+    let outcome = tokio::time::timeout(timeout, async {
+        loop {
+            match events.recv().await {
+                Some(SignalingEvent::Registered { peers }) => {
+                    return Ok(peers);
+                }
+                Some(SignalingEvent::Error { code, message }) => {
+                    return Err(match code {
+                        ErrorCode::RoomFull => SignalingError::RoomFull,
+                        other => {
+                            SignalingError::Transport(format!("rendezvous: {other:?}: {message}"))
+                        }
+                    });
+                }
+                Some(SignalingEvent::Closed { reason }) => {
+                    return Err(SignalingError::Transport(reason));
+                }
+                Some(_) => continue,
+                None => return Err(SignalingError::Closed),
             }
-            _ => {}
         }
-    }
-
-    Err(SignalingError::Timeout)
-}
-
-fn validate_rendezvous_url(url: &str, allow_insecure: bool) -> Result<(), SignalingError> {
-    validate_url(url, allow_insecure).map_err(|error| {
-        SignalingError::InvalidUrl(match error {
-            crate::modules::protocol::InviteError::InvalidRendezvousUrl => {
-                "URL do Rendezvous inválida; use wss:// (ws:// apenas em LAN/debug)".to_owned()
-            }
-            other => other.to_string(),
-        })
     })
-}
+    .await
+    .map_err(|_| SignalingError::Timeout)??;
 
-// Mantém o tipo público do WebSocket nomeável em logs e testes, sem expor
-// detalhes do tungstenite no restante da aplicação.
-pub type SignalingSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+    Ok(outcome)
+}
 
 #[cfg(test)]
 mod tests {
-    use super::validate_rendezvous_url;
+    use crate::modules::protocol::validate_rendezvous_url;
 
     #[test]
     fn aceita_wss_e_ws_local_apenas_com_bypass() {

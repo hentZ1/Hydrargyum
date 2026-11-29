@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use ring::hmac;
@@ -13,7 +16,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request};
-use tokio_tungstenite::{WebSocketStream, accept_hdr_async};
+use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
 
 use crate::modules::protocol::{
     ClientMessage, EncryptedSignal, ErrorCode, IceServer, PeerId, ServerMessage,
@@ -28,9 +31,26 @@ const TURN_CREDENTIAL_TTL_SECONDS: u64 = 3600;
 const CONNECTION_WINDOW: Duration = Duration::from_secs(60);
 const REAPER_INTERVAL: Duration = Duration::from_secs(1);
 const PING_PAYLOAD: &[u8] = b"hydrargyum-ping";
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING_HANDSHAKES: usize = 64;
+/// Teto do WebSocket, bem acima do limite da aplicação: mensagens entre 64 KiB
+/// e este valor recebem `ErrorCode::RateLimited` em JSON; acima disso o quadro
+/// é recusado pelo protocolo.
+const MAX_WS_MESSAGE_SIZE: usize = 1024 * 1024;
+/// Fila por conexão: um peer lento não pode acumular memória sem limite nem
+/// atrasar indefinidamente os Pongs/PeerJoined.
+const MAX_OUTBOUND_MESSAGES: usize = 512;
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+fn websocket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    // Aceitamos no WS um pouco mais que o limite da aplicação para que uma
+    // mensagem gigante receba `ErrorCode::RateLimited` em JSON, em vez de um
+    // erro de protocolo que fecha o socket sem explicação. O teto do WS ainda
+    // protege contra quadros muito maiores.
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE_SIZE))
+        .max_frame_size(Some(MAX_WS_MESSAGE_SIZE))
+        .max_write_buffer_size(MAX_MESSAGE_SIZE * 4)
 }
 
 /// Chave de limites por cliente. IPv6 é agregado por /64; IPv4 é por IP.
@@ -56,7 +76,10 @@ impl ClientKey {
 
 #[derive(Clone)]
 struct PeerHandle {
-    tx: mpsc::UnboundedSender<ServerMessage>,
+    tx: mpsc::Sender<ServerMessage>,
+    /// Identifica a conexão WebSocket que registrou este peer, para que uma
+    /// reconexão rápida não seja removida pelo `mark_empty` da conexão antiga.
+    connection_id: u64,
 }
 
 struct Room {
@@ -77,13 +100,27 @@ struct StateInner {
 struct ServerState {
     inner: Mutex<StateInner>,
     config: RendezvousConfig,
+    /// Limita handshakes TLS/HTTP em andamento, antes de qualquer autenticação.
+    pending_handshakes: Arc<tokio::sync::Semaphore>,
 }
 
 impl ServerState {
-    fn new(config: RendezvousConfig) -> Self {
+    fn new(mut config: RendezvousConfig) -> Self {
+        // Configurações construídas em código não passam por `load()`: evita
+        // que `interval(0)` entre em panic (com `panic = abort` em release).
+        if config.ping_interval.is_zero() {
+            config.ping_interval = Duration::from_secs(1);
+        }
+        if config.pong_misses == 0 {
+            config.pong_misses = 1;
+        }
+        if config.room_ttl.is_zero() {
+            config.room_ttl = Duration::from_secs(5);
+        }
         Self {
             inner: Mutex::new(StateInner::default()),
             config,
+            pending_handshakes: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES)),
         }
     }
 }
@@ -224,8 +261,15 @@ async fn accept_loop(listener: TcpListener, state: Arc<ServerState>) -> std::io:
     loop {
         let (stream, address) = listener.accept().await?;
         let state = Arc::clone(&state);
+        let permit = match Arc::clone(&state.pending_handshakes).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                log::debug!("rendezvous: muitos handshakes pendentes; conexão recusada");
+                continue;
+            }
+        };
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, state, address.ip()).await {
+            if let Err(error) = handle_connection(stream, state, address.ip(), permit).await {
                 log::debug!("rendezvous: conexão encerrada: {error}");
             }
         });
@@ -243,15 +287,27 @@ async fn accept_loop_tls(
         let (stream, address) = listener.accept().await?;
         let state = Arc::clone(&state);
         let acceptor = Arc::clone(&acceptor);
+        let permit = match Arc::clone(&state.pending_handshakes).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                log::debug!("rendezvous TLS: muitos handshakes pendentes; conexão recusada");
+                continue;
+            }
+        };
         tokio::spawn(async move {
-            let stream = match acceptor.accept(stream).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    log::debug!("rendezvous TLS: handshake falhou: {error}");
-                    return;
-                }
-            };
-            if let Err(error) = handle_connection(stream, state, address.ip()).await {
+            let stream =
+                match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) => {
+                        log::debug!("rendezvous TLS: handshake falhou: {error}");
+                        return;
+                    }
+                    Err(_) => {
+                        log::debug!("rendezvous TLS: handshake excedeu {HANDSHAKE_TIMEOUT:?}");
+                        return;
+                    }
+                };
+            if let Err(error) = handle_connection(stream, state, address.ip(), permit).await {
                 log::debug!("rendezvous TLS: conexão encerrada: {error}");
             }
         });
@@ -297,24 +353,35 @@ async fn handle_connection<S>(
     stream: S,
     state: Arc<ServerState>,
     socket_ip: IpAddr,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let forwarded = Arc::new(StdMutex::new(None::<IpAddr>));
     let forwarded_for_callback = Arc::clone(&forwarded);
-    let websocket = accept_hdr_async(stream, move |request: &Request, response| {
-        if let Some(value) = request.headers().get("x-forwarded-for") {
-            let candidate = value
-                .to_str()
-                .ok()
-                .and_then(|text| text.split(',').next())
-                .and_then(|text| IpAddr::from_str(text.trim()).ok());
-            *forwarded_for_callback.lock().unwrap() = candidate;
-        }
-        Ok::<_, ErrorResponse>(response)
-    })
-    .await?;
+    let websocket = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        accept_hdr_async_with_config(
+            stream,
+            move |request: &Request, response| {
+                if let Some(value) = request.headers().get("x-forwarded-for") {
+                    // O salto mais à direita é o acrescentado pelo proxy de
+                    // confiança; o cliente pode forjar apenas os anteriores.
+                    let candidate = value
+                        .to_str()
+                        .ok()
+                        .and_then(|text| text.split(',').next_back())
+                        .and_then(|text| IpAddr::from_str(text.trim()).ok());
+                    *forwarded_for_callback.lock().unwrap() = candidate;
+                }
+                Ok::<_, ErrorResponse>(response)
+            },
+            Some(websocket_config()),
+        ),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("handshake WebSocket excedeu {HANDSHAKE_TIMEOUT:?}"))??;
     let (mut sink, mut stream) = websocket.split();
 
     let trusted = state
@@ -329,6 +396,8 @@ where
     };
     let client_key = ClientKey::from_ip(client_ip);
 
+    // O cliente é o último salto do X-Forwarded-For quando o socket vem de
+    // um proxy confiável; o cliente não consegue forjar esse último valor.
     {
         let mut inner = state.inner.lock().await;
         if !inner.register_connection(
@@ -347,9 +416,11 @@ where
             return Ok(());
         }
     }
+    // Handshake concluído: libera a vaga para a próxima conexão.
+    drop(permit);
 
-    let first = match stream.next().await {
-        Some(Ok(Message::Text(text))) => {
+    let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.next()).await {
+        Ok(Some(Ok(Message::Text(text)))) => {
             if text.len() > MAX_MESSAGE_SIZE {
                 send_error(&mut sink, ErrorCode::RateLimited, "mensagem muito grande").await;
                 let _ = sink.close().await;
@@ -364,9 +435,10 @@ where
                 }
             }
         }
-        Some(Ok(_)) => anyhow::bail!("primeira mensagem deve ser Register em texto"),
-        Some(Err(error)) => return Err(error.into()),
-        None => return Ok(()),
+        Ok(Some(Ok(_))) => anyhow::bail!("primeira mensagem deve ser Register em texto"),
+        Ok(Some(Err(error))) => return Err(error.into()),
+        Ok(None) => return Ok(()),
+        Err(_) => anyhow::bail!("primeira mensagem excedeu {HANDSHAKE_TIMEOUT:?}"),
     };
 
     let (room, peer_id, display_name) = match first {
@@ -387,9 +459,9 @@ where
         }
     };
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    let (out_tx, mut out_rx) = mpsc::channel::<ServerMessage>(MAX_OUTBOUND_MESSAGES);
 
-    let (_existing, previous_peers) =
+    let (_existing, previous_peers, connection_id) =
         match prepare_room(&state, &room, peer_id, client_key, out_tx).await {
             Ok(result) => result,
             Err(code) => {
@@ -406,25 +478,35 @@ where
         };
 
     for handle in previous_peers {
-        let _ = handle.tx.send(ServerMessage::PeerJoined {
-            peer_id,
-            display_name: display_name.clone(),
-        });
+        if handle
+            .tx
+            .try_send(ServerMessage::PeerJoined {
+                peer_id,
+                display_name: display_name.clone(),
+            })
+            .is_err()
+        {
+            log::debug!("rendezvous: fila de saída cheia ao anunciar {peer_id}");
+        }
     }
 
     let mut ping = tokio::time::interval(state.config.ping_interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ping.tick().await;
-    let mut missing_pongs = 0usize;
+    let mut last_pong = Instant::now();
+    let pong_deadline = state
+        .config
+        .ping_interval
+        .saturating_mul(state.config.pong_misses.max(1) as u32);
 
     let result = loop {
         tokio::select! {
             _ = ping.tick() => {
-                if missing_pongs >= state.config.pong_misses {
+                if last_pong.elapsed() >= pong_deadline {
                     break Ok(());
                 }
-                missing_pongs += 1;
-                if sink.send(Message::Ping(PING_PAYLOAD.to_vec().into())).await.is_err() {
+                let ping = Message::Ping(PING_PAYLOAD.to_vec().into());
+                if tokio::time::timeout(SEND_TIMEOUT, sink.send(ping)).await.is_err() {
                     break Ok(());
                 }
             }
@@ -456,8 +538,8 @@ where
                             }
                         }
                     }
-                    Some(Ok(Message::Pong(data))) if data.as_ref() == PING_PAYLOAD => {
-                        missing_pongs = missing_pongs.saturating_sub(1);
+                    Some(Ok(Message::Pong(_))) => {
+                        last_pong = Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | None => break Ok(()),
                     Some(Ok(_)) => {}
@@ -468,7 +550,10 @@ where
                 match outgoing {
                     Some(message) => {
                         let text = serde_json::to_string(&message)?;
-                        if sink.send(Message::Text(text.into())).await.is_err() {
+                        if tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Text(text.into())))
+                            .await
+                            .is_err()
+                        {
                             break Ok(());
                         }
                     }
@@ -478,7 +563,7 @@ where
         }
     };
 
-    mark_empty(&state, &room, peer_id).await;
+    mark_empty(&state, &room, peer_id, connection_id).await;
     let _ = sink.close().await;
     result
 }
@@ -490,8 +575,8 @@ async fn prepare_room(
     room: &str,
     peer_id: PeerId,
     client_key: ClientKey,
-    out_tx: mpsc::UnboundedSender<ServerMessage>,
-) -> Result<(Vec<PeerId>, Vec<PeerHandle>), ErrorCode> {
+    out_tx: mpsc::Sender<ServerMessage>,
+) -> Result<(Vec<PeerId>, Vec<PeerHandle>, u64), ErrorCode> {
     let mut inner = state.inner.lock().await;
     purge_expired(&mut inner, &state.config);
 
@@ -499,6 +584,14 @@ async fn prepare_room(
     let existing_count = inner.rooms_by_ip.get(&client_key).map_or(0, HashSet::len);
     if is_new_room && existing_count >= state.config.max_rooms_per_ip {
         return Err(ErrorCode::RateLimited);
+    }
+
+    // Validação antes de qualquer mutação: um peer rejeitado não pode virar
+    // creator nem cancelar o TTL de uma sala vazia.
+    if inner.rooms.get(room).is_some_and(|current| {
+        current.peers.len() >= MAX_PARTICIPANTS && !current.peers.contains_key(&peer_id)
+    }) {
+        return Err(ErrorCode::RoomFull);
     }
 
     let old_creator = inner
@@ -514,25 +607,38 @@ async fn prepare_room(
         creator: client_key.clone(),
         empty_since: None,
     });
+    // Reconexão com o mesmo `peer_id` substitui o handle anterior. Isso cobre
+    // a janela entre o fechamento do socket e o `mark_empty` assíncrono.
+    if room_state.peers.remove(&peer_id).is_some() {
+        log::debug!("rendezvous: reconexão do peer {peer_id} substituiu handle anterior");
+    }
     room_state.creator = client_key.clone();
     room_state.empty_since = None;
 
-    if room_state.peers.contains_key(&peer_id) {
-        return Err(ErrorCode::DuplicatePeer);
-    }
-    if room_state.peers.len() >= MAX_PARTICIPANTS {
-        return Err(ErrorCode::RoomFull);
-    }
-
     let existing: Vec<PeerId> = room_state.peers.keys().copied().collect();
     let previous: Vec<PeerHandle> = room_state.peers.values().cloned().collect();
-    let _ = out_tx.send(ServerMessage::Registered {
-        peers: existing.clone(),
-    });
-    let _ = out_tx.send(ServerMessage::IceConfig {
-        ice_servers: generate_ice_config(&state.config),
-    });
-    room_state.peers.insert(peer_id, PeerHandle { tx: out_tx });
+    if out_tx
+        .try_send(ServerMessage::Registered {
+            peers: existing.clone(),
+        })
+        .is_err()
+        || out_tx
+            .try_send(ServerMessage::IceConfig {
+                ice_servers: generate_ice_config(&state.config),
+            })
+            .is_err()
+    {
+        return Err(ErrorCode::RateLimited);
+    }
+    static CONNECTION_SEQ: AtomicU64 = AtomicU64::new(1);
+    let connection_id = CONNECTION_SEQ.fetch_add(1, Ordering::Relaxed);
+    room_state.peers.insert(
+        peer_id,
+        PeerHandle {
+            tx: out_tx,
+            connection_id,
+        },
+    );
 
     inner
         .rooms_by_ip
@@ -540,7 +646,7 @@ async fn prepare_room(
         .or_default()
         .insert(room.to_owned());
 
-    Ok((existing, previous))
+    Ok((existing, previous, connection_id))
 }
 
 async fn send_error<S>(
@@ -554,7 +660,7 @@ async fn send_error<S>(
         code,
         message: message.to_owned(),
     }) {
-        let _ = sink.send(Message::Text(text.into())).await;
+        let _ = tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Text(text.into()))).await;
     }
 }
 
@@ -571,12 +677,14 @@ fn generate_ice_config(config: &RendezvousConfig) -> Vec<IceServer> {
             .unwrap_or(Duration::ZERO)
             .as_secs();
         let username = format!("{exp_secs}:hydrargyum");
-        let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+        // TURN REST API do coturn: HMAC-SHA1 do usuario em base64, com
+        // `use-auth-secret`/`static-auth-secret` no servidor TURN.
+        let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret);
         let tag = hmac::sign(&key, username.as_bytes());
         servers.push(IceServer {
             urls: vec![url.clone()],
             username: Some(username),
-            credential: Some(to_hex(tag.as_ref())),
+            credential: Some(BASE64.encode(tag.as_ref())),
         });
     }
 
@@ -595,22 +703,22 @@ async fn relay(
         return;
     };
 
+    let message = ServerMessage::Relay {
+        from,
+        payload: payload.clone(),
+    };
     match to {
         Some(target) => {
-            if let Some(handle) = room_state.peers.get(&target) {
-                let _ = handle.tx.send(ServerMessage::Relay {
-                    from,
-                    payload: payload.clone(),
-                });
+            if let Some(handle) = room_state.peers.get(&target)
+                && handle.tx.try_send(message).is_err()
+            {
+                log::debug!("rendezvous: fila de saída cheia ao relay para {target}");
             }
         }
         None => {
             for (peer_id, handle) in &room_state.peers {
-                if *peer_id != from {
-                    let _ = handle.tx.send(ServerMessage::Relay {
-                        from,
-                        payload: payload.clone(),
-                    });
+                if *peer_id != from && handle.tx.try_send(message.clone()).is_err() {
+                    log::debug!("rendezvous: fila de saída cheia ao relay para {peer_id}");
                 }
             }
         }
@@ -619,19 +727,26 @@ async fn relay(
 
 /// Remove o peer e marca a sala como vazia. A remoção efetiva acontece no
 /// reaper, após `room_ttl`, para permitir reconexões curtas.
-async fn mark_empty(state: &ServerState, room: &str, peer_id: PeerId) {
+async fn mark_empty(state: &ServerState, room: &str, peer_id: PeerId, connection_id: u64) {
     let mut inner = state.inner.lock().await;
     let Some(room_state) = inner.rooms.get_mut(room) else {
         return;
     };
 
-    room_state.peers.remove(&peer_id);
-    for handle in room_state.peers.values() {
-        let _ = handle.tx.send(ServerMessage::PeerLeft { peer_id });
-    }
+    // Só remove se esta ainda for a conexão que registrou o peer.
+    let removed = room_state
+        .peers
+        .get(&peer_id)
+        .is_some_and(|handle| handle.connection_id == connection_id);
+    if removed {
+        room_state.peers.remove(&peer_id);
+        for handle in room_state.peers.values() {
+            let _ = handle.tx.try_send(ServerMessage::PeerLeft { peer_id });
+        }
 
-    if room_state.peers.is_empty() {
-        room_state.empty_since = Some(Instant::now());
+        if room_state.peers.is_empty() {
+            room_state.empty_since = Some(Instant::now());
+        }
     }
 }
 

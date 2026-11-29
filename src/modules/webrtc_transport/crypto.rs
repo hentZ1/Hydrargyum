@@ -28,6 +28,12 @@ pub enum CryptoError {
     #[error("mensagem grande demais para o AEAD")]
     TooLarge,
 
+    #[error("payload cifrado curto demais para conter a tag de autenticação")]
+    TooShort,
+
+    #[error("falha ao obter entropia do sistema")]
+    Entropy,
+
     // Erro interno de cifragem.
     #[error("erro interno de cifragem: {0}")]
     Internal(String),
@@ -55,7 +61,7 @@ impl RoomSecret {
         let mut bytes = vec![0u8; n];
         SystemRandom::new()
             .fill(&mut bytes)
-            .map_err(|_| CryptoError::TooLarge)?;
+            .map_err(|_| CryptoError::Entropy)?;
         Ok(RoomSecret(bytes))
     }
 
@@ -145,15 +151,16 @@ pub fn encrypt(secret: &RoomSecret, payload: &[u8]) -> Result<(Vec<u8>, Vec<u8>)
 //
 // # Erros
 //
-// Retorna `CryptoError::TooLarge` se o payload for muito pequeno,
-// ou `CryptoError::Internal` se a decifragem ou autenticação falhar.
+// Retorna `CryptoError::TooShort` se o payload não contém a tag de
+// autenticação, `CryptoError::Entropy` se o nonce for inválido ou
+// `CryptoError::Internal` se a autenticação falhar.
 pub fn decrypt(
     secret: &RoomSecret,
     nonce: &[u8],
     sealed_payload: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
     if sealed_payload.len() < 16 {
-        return Err(CryptoError::TooLarge);
+        return Err(CryptoError::TooShort);
     }
 
     let context = AeadContext::new(secret)?;

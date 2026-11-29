@@ -40,8 +40,29 @@ let currentStatus = null;
 let calling = false;
 let hangingUp = false;
 let settingsOpen = false;
+// Eventos recebidos enquanto uma chamada está sendo iniciada/encerrada não
+// podem ser descartados: são reaplicados quando a transição termina.
+let pendingSessionEvents = [];
+let statusTimer = null;
+
+function clearStatusTimer() {
+  if (statusTimer !== null) {
+    clearTimeout(statusTimer);
+    statusTimer = null;
+  }
+}
+
+function scheduleStatusRestore(delay, restore) {
+  clearStatusTimer();
+  statusTimer = setTimeout(() => {
+    statusTimer = null;
+    restore();
+  }, delay);
+}
 
 function setStatus(kind, text) {
+  // Qualquer mudança de status cancela mensagens temporárias pendentes.
+  clearStatusTimer();
   el.status.className = "status " + kind;
   el.status.textContent = text;
 }
@@ -145,8 +166,17 @@ function renderStatus(status) {
 const SAFE_ERRORS = [
   "URL do Rendezvous inválida",
   "URL anunciada inválida",
+  "URL anunciada não configurada",
   "URL do host inválida",
+  "host do Rendezvous inválido",
   "falha na configuração TLS",
+  "a porta do Rendezvous do host já está em uso",
+  "tempo limite ao conectar ao Rendezvous",
+  "tempo limite ao configurar o roteador UPnP",
+  "credenciais TURN rejeitadas",
+  "tempo limite de conexão ICE",
+  "nenhum caminho direto",
+  "sala cheia no Rendezvous",
   "não foi possível conectar ao Rendezvous",
   "falha na conexão com os participantes",
   "falha no servidor de sinalização do host",
@@ -169,6 +199,13 @@ function friendlyError(error, fallback) {
   return fallback;
 }
 
+// IPv6 precisa de colchetes para montar uma autoridade válida em wss://.
+function formatHostForUrl(ip) {
+  const value = String(ip || "").trim();
+  if (!value) return "";
+  return value.includes(":") && !value.startsWith("[") ? "[" + value + "]" : value;
+}
+
 async function startCall(kind) {
   if (!hasTauri) {
     el.warning.classList.remove("hidden");
@@ -177,6 +214,7 @@ async function startCall(kind) {
   if (calling || currentStatus) return;
 
   calling = true;
+  pendingSessionEvents = [];
   setView(false);
   setStatus("connecting", "Conectando…");
 
@@ -197,6 +235,7 @@ async function startCall(kind) {
     setStatus("error", friendlyError(error, kind === "create" ? "Falha ao criar chamada" : "Falha ao entrar"));
   } finally {
     calling = false;
+    replaySessionEvents();
     setView(Boolean(currentStatus));
   }
 }
@@ -262,9 +301,9 @@ async function copyInvite() {
   if (copied) {
     el.callInvite.select();
     setStatus("active", "Convite copiado");
-    setTimeout(() => {
+    scheduleStatusRestore(2000, () => {
       if (currentStatus?.admitted) setStatus("active", "Na chamada");
-    }, 2000);
+    });
   } else {
     el.callInvite.focus();
     el.callInvite.select();
@@ -286,6 +325,7 @@ async function hangup() {
     setStatus("error", friendlyError(error, "Falha ao desligar"));
   } finally {
     hangingUp = false;
+    replaySessionEvents();
     setView(Boolean(currentStatus));
   }
 }
@@ -332,10 +372,10 @@ async function saveSettings() {
     await invoke("settings_save", { settings });
     closeSettings();
     setStatus("active", "Configurações salvas");
-    setTimeout(() => {
+    scheduleStatusRestore(1500, () => {
       if (currentStatus?.admitted) setStatus("active", "Na chamada");
       else setStatus("disconnected", "Desconectado");
-    }, 1500);
+    });
   } catch (error) {
     setStatus("error", friendlyError(error, "Falha ao salvar configurações"));
   }
@@ -348,6 +388,8 @@ async function detectPublicIp() {
   el.detectIpStatus.textContent = "";
   try {
     const ip = await invoke("settings_detect_ip");
+    const host = formatHostForUrl(ip);
+    if (!host) throw new Error("o serviço não retornou um IP público");
     let port = 9000;
 
     // Com UPnP ativo, usa a porta externa realmente mapeada pelo roteador.
@@ -360,11 +402,11 @@ async function detectPublicIp() {
       } catch {}
     }
 
-    el.advertiseUrl.value = "wss://" + ip + ":" + port;
+    el.advertiseUrl.value = "wss://" + host + ":" + port;
     el.detectIpStatus.textContent = "IP detectado: " + ip + " (porta " + port + ")";
     el.detectIpStatus.style.color = "var(--success)";
   } catch (error) {
-    const detail = typeof error === "string" ? error.trim() : "";
+    const detail = (typeof error === "string" ? error : error?.message || "").trim();
     el.detectIpStatus.textContent = detail
       ? "Falha ao detectar IP público: " + detail
       : "Falha ao detectar IP público";
@@ -390,19 +432,40 @@ async function testUpnp() {
   el.upnpStatus.textContent = "";
   try {
     const result = await invoke("upnp_add_mapping");
-    if (result.success) {
-      const port = result.external_port || 9000;
-      const host = result.external_ip || "SEU_IP_PUBLICO";
-      el.advertiseUrl.value = "wss://" + host + ":" + port;
-      el.upnpStatus.textContent = "UPnP OK: porta " + port + " mapeada em " + host;
-      el.upnpStatus.style.color = "var(--success)";
-      // O teste não deve deixar um mapeamento órfão no roteador.
-      try { await invoke("upnp_remove_mapping"); } catch {}
-    } else {
-      el.upnpStatus.textContent = "UPnP falhou: " + (result.error || "erro desconhecido");
+    if (!result?.success) {
+      el.advertiseUrl.value = "";
+      el.upnpStatus.textContent = "UPnP falhou: " + (result?.error || "erro desconhecido");
       el.upnpStatus.style.color = "var(--danger)";
+      return;
+    }
+
+    const port = result.external_port || 9000;
+    const host = formatHostForUrl(result.external_ip);
+    // O teste é temporário: remove o mapeamento e nunca deixa no campo uma URL
+    // cuja porta acabou de ser fechada.
+    let removalError = "";
+    try {
+      const removed = await invoke("upnp_remove_mapping");
+      if (removed && !removed.success && removed.error) removalError = removed.error;
+    } catch (error) {
+      removalError = typeof error === "string" ? error : error?.message || "erro ao remover";
+    }
+
+    el.advertiseUrl.value = "";
+    const onde = host ? " em " + host : "";
+    if (removalError) {
+      el.upnpStatus.textContent =
+        "UPnP testado na porta " + port + onde + ", mas a remoção falhou: " + removalError +
+        ". Configure a URL anunciada manualmente ou ative o UPnP automático.";
+      el.upnpStatus.style.color = "var(--danger)";
+    } else {
+      el.upnpStatus.textContent =
+        "UPnP OK: porta " + port + onde + " foi mapeada e removida (teste temporário)." +
+        " Para usar, configure a URL anunciada ou ative o UPnP automático.";
+      el.upnpStatus.style.color = "var(--success)";
     }
   } catch (error) {
+    el.advertiseUrl.value = "";
     el.upnpStatus.textContent = "Erro ao testar UPnP: " + error;
     el.upnpStatus.style.color = "var(--danger)";
   } finally {
@@ -441,21 +504,42 @@ function updateThemeButtons(theme) {
   }
 }
 
+function applySessionEvent(kind, payload) {
+  if (kind === "session-status") {
+    if (payload) renderStatus(payload);
+    return;
+  }
+
+  renderStatus(null);
+  if (payload?.error) {
+    setStatus("error", friendlyError(payload.error, "Chamada encerrada"));
+  } else {
+    setStatus("disconnected", "Desconectado");
+  }
+}
+
+function enqueueSessionEvent(kind, payload) {
+  if (calling || hangingUp) {
+    pendingSessionEvents.push({ kind, payload });
+    return;
+  }
+  applySessionEvent(kind, payload);
+}
+
+function replaySessionEvents() {
+  if (calling || hangingUp) return;
+  const queued = pendingSessionEvents;
+  pendingSessionEvents = [];
+  for (const event of queued) applySessionEvent(event.kind, event.payload);
+}
+
 async function setupEvents() {
   await listen("session-status", (event) => {
-    if (hangingUp || calling) return;
-    if (event?.payload) renderStatus(event.payload);
+    enqueueSessionEvent("session-status", event?.payload);
   });
 
   await listen("session-ended", (event) => {
-    if (calling || hangingUp) return;
-    const payload = event?.payload ?? {};
-    renderStatus(null);
-    if (payload.error) {
-      setStatus("error", friendlyError(payload.error, "Chamada encerrada"));
-    } else {
-      setStatus("disconnected", "Desconectado");
-    }
+    enqueueSessionEvent("session-ended", event?.payload ?? {});
   });
 }
 

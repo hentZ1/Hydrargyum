@@ -1,12 +1,14 @@
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use rtc::ice::mdns::MulticastDnsMode;
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::rtp_transceiver::SSRC;
 use rtc::rtp_transceiver::rtp_sender::{
@@ -19,7 +21,8 @@ use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceCandidateInit,
-    RTCPeerConnectionIceEvent, RTCPeerConnectionState, Registry,
+    RTCIceGatheringState, RTCPeerConnectionIceErrorEvent, RTCPeerConnectionIceEvent,
+    RTCPeerConnectionState, Registry,
 };
 
 use crate::modules::audio_types::{FRAME_MS, OPUS_PAYLOAD_TYPE};
@@ -34,6 +37,9 @@ struct SharedState {
     control: Mutex<Option<Arc<dyn DataChannel>>>,
     connected: AtomicBool,
     control_ready: AtomicBool,
+    /// Snapshot local usado como fallback quando a coleta termina. O envio
+    /// normal continua sendo trickle ICE (um evento por candidato).
+    gathered_candidates: Mutex<Vec<RTCIceCandidateInit>>,
 }
 
 /// Uma conexão WebRTC direta com outro participante.
@@ -48,10 +54,12 @@ pub struct PeerLink {
     polite: bool,
     has_local_offer: AtomicBool,
     remote_description_set: AtomicBool,
+    remote_ufrag: Mutex<Option<String>>,
     negotiation_id: AtomicU64,
     negotiation_lock: Mutex<()>,
     pending_candidates: Mutex<Vec<RTCIceCandidateInit>>,
-    created_at: Instant,
+    /// Reiniciado em cada ICE restart para dar uma nova janela de timeout.
+    created_at: StdMutex<Instant>,
 }
 
 impl PeerLink {
@@ -62,10 +70,13 @@ impl PeerLink {
         config: &TransportConfig,
         event_tx: tokio::sync::mpsc::UnboundedSender<TransportEvent>,
     ) -> Result<Self, TransportError> {
+        config.validate_ice_config()?;
+
         let shared = Arc::new(SharedState {
             control: Mutex::new(None),
             connected: AtomicBool::new(false),
             control_ready: AtomicBool::new(false),
+            gathered_candidates: Mutex::new(Vec::new()),
         });
 
         let handler = Arc::new(TransportHandler {
@@ -77,19 +88,25 @@ impl PeerLink {
         let mut media_engine = TransportConfig::media_engine()?;
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
 
-        let mut rtc_config_builder =
-            RTCConfigurationBuilder::new().with_ice_servers(config.ice_servers.clone());
-        if let Some(policy) = config.ice_transport_policy {
-            rtc_config_builder = rtc_config_builder.with_ice_transport_policy(policy);
-        }
-        let rtc_config = rtc_config_builder.build();
+        // Timeouts mais curtos que os defaults da biblioteca (5s/25s): uma
+        // conexão morta precisa ser detectada dentro do peer_timeout da malha.
+        let setting_engine = SettingEngineBuilder::new()
+            .with_ice_timeouts(
+                Some(Duration::from_secs(3)),
+                Some(Duration::from_secs(8)),
+                Some(Duration::from_secs(2)),
+            )
+            .with_dcep_handshake_timeout(Some(Duration::from_secs(5)))
+            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
+            .build();
 
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
-                .with_configuration(rtc_config)
+                .with_configuration(config.rtc_configuration())
                 .with_media_engine(media_engine)
                 .with_interceptor_registry(registry)
                 .with_handler(handler)
+                .with_setting_engine(setting_engine)
                 .with_udp_addrs(vec![config.udp_bind.clone()])
                 .build()
                 .await?,
@@ -136,17 +153,22 @@ impl PeerLink {
             polite: local_peer_id > peer_id,
             has_local_offer: AtomicBool::new(false),
             remote_description_set: AtomicBool::new(false),
+            remote_ufrag: Mutex::new(None),
             negotiation_id: AtomicU64::new(0),
             negotiation_lock: Mutex::new(()),
             pending_candidates: Mutex::new(Vec::new()),
-            created_at: Instant::now(),
+            created_at: StdMutex::new(Instant::now()),
         })
     }
 
     /// Retorna `true` se a conexão ainda não foi estabelecida e já excedeu o
     /// `timeout` desde a criação deste `PeerLink`.
     pub fn is_connection_timed_out(&self, timeout: Duration) -> bool {
-        !self.is_connected() && self.created_at.elapsed() > timeout
+        !self.is_connected()
+            && self
+                .created_at
+                .lock()
+                .map_or(false, |created| created.elapsed() > timeout)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -161,12 +183,42 @@ impl PeerLink {
         !self.polite
     }
 
+    /// Aplica uma nova configuração ICE (URLs/credenciais) nesta conexão.
+    pub async fn apply_configuration(
+        &self,
+        config: &TransportConfig,
+    ) -> Result<(), TransportError> {
+        self.pc
+            .set_configuration(config.rtc_configuration())
+            .await?;
+        Ok(())
+    }
+
     /// Cria a oferta inicial. Retorna `(negotiation_id, sdp)`.
     pub async fn create_offer(&self) -> Result<(u64, String), TransportError> {
         let _guard = self.negotiation_lock.lock().await;
         let offer = self.pc.create_offer(None).await?;
         self.pc.set_local_description(offer.clone()).await?;
         self.has_local_offer.store(true, Ordering::Release);
+        let id = self.negotiation_id.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok((id, offer.sdp))
+    }
+
+    /// Reinicia o ICE e cria uma nova oferta para este peer.
+    ///
+    /// Chamado quando o peer estourou o timeout de ICE. Candidatos da geração
+    /// anterior são descartados para não serem aplicados com ufrag antigo.
+    pub async fn restart_negotiation(&self) -> Result<(u64, String), TransportError> {
+        let _guard = self.negotiation_lock.lock().await;
+        self.reset_remote_negotiation().await;
+
+        self.pc.restart_ice().await?;
+        let offer = self.pc.create_offer(None).await?;
+        self.pc.set_local_description(offer.clone()).await?;
+        self.has_local_offer.store(true, Ordering::Release);
+        if let Ok(mut created_at) = self.created_at.lock() {
+            *created_at = Instant::now();
+        }
         let id = self.negotiation_id.fetch_add(1, Ordering::AcqRel) + 1;
         Ok((id, offer.sdp))
     }
@@ -181,6 +233,7 @@ impl PeerLink {
         sdp: String,
     ) -> Result<Option<String>, TransportError> {
         let _guard = self.negotiation_lock.lock().await;
+        self.reject_stale_negotiation(negotiation_id)?;
 
         if self.has_local_offer.load(Ordering::Acquire) {
             if !self.polite {
@@ -194,31 +247,39 @@ impl PeerLink {
             let rollback = RTCSessionDescription::rollback(None)?;
             self.pc.set_local_description(rollback).await?;
             self.has_local_offer.store(false, Ordering::Release);
+            self.reset_remote_negotiation().await;
         }
 
+        let ufrag = sdp_ice_ufrag(&sdp);
         let offer = RTCSessionDescription::offer(sdp)?;
         self.pc.set_remote_description(offer).await?;
         self.remote_description_set.store(true, Ordering::Release);
+        *self.remote_ufrag.lock().await = ufrag;
         self.drain_pending_candidates().await;
 
         let answer = self.pc.create_answer(None).await?;
         self.pc.set_local_description(answer.clone()).await?;
         self.has_local_offer.store(false, Ordering::Release);
-        self.negotiation_id.store(negotiation_id, Ordering::Release);
+        self.advance_negotiation(negotiation_id);
         Ok(Some(answer.sdp))
     }
 
     pub async fn accept_answer(
         &self,
-        _negotiation_id: u64,
+        negotiation_id: u64,
         sdp: String,
     ) -> Result<(), TransportError> {
         let _guard = self.negotiation_lock.lock().await;
+        self.reject_stale_negotiation(negotiation_id)?;
+
+        let ufrag = sdp_ice_ufrag(&sdp);
         let answer = RTCSessionDescription::answer(sdp)?;
         self.pc.set_remote_description(answer).await?;
         self.has_local_offer.store(false, Ordering::Release);
         self.remote_description_set.store(true, Ordering::Release);
+        *self.remote_ufrag.lock().await = ufrag;
         self.drain_pending_candidates().await;
+        self.advance_negotiation(negotiation_id);
         Ok(())
     }
 
@@ -226,21 +287,40 @@ impl PeerLink {
         &self,
         candidate: RTCIceCandidateInit,
     ) -> Result<(), TransportError> {
-        if self.remote_description_set.load(Ordering::Acquire) {
-            self.pc.add_ice_candidate(candidate).await?;
-        } else {
-            self.pending_candidates.lock().await.push(candidate);
-        }
+        // Sempre enfileira: a aplicação acontece sob `negotiation_lock`, depois
+        // que a descrição remota da geração correspondente foi instalada.
+        let _guard = self.negotiation_lock.lock().await;
+        self.pending_candidates.lock().await.push(candidate);
+        self.drain_pending_candidates().await;
         Ok(())
     }
 
+    /// Drena candidatos pendentes. Chamado sempre com `negotiation_lock` tomado.
     async fn drain_pending_candidates(&self) {
+        if !self.remote_description_set.load(Ordering::Acquire) {
+            return;
+        }
+
         let candidates = {
             let mut pending = self.pending_candidates.lock().await;
             std::mem::take(&mut *pending)
         };
+        if candidates.is_empty() {
+            return;
+        }
 
+        let active_ufrag = self.remote_ufrag.lock().await.clone();
         for candidate in candidates {
+            if !ufrag_matches(
+                active_ufrag.as_deref(),
+                candidate.username_fragment.as_deref(),
+            ) {
+                log::debug!(
+                    "peer {}: candidato ICE descartado por ufrag antigo",
+                    self.peer_id
+                );
+                continue;
+            }
             if let Err(error) = self.pc.add_ice_candidate(candidate).await {
                 log::warn!(
                     "peer {}: falha ao aplicar candidato ICE pendente: {error}",
@@ -248,6 +328,34 @@ impl PeerLink {
                 );
             }
         }
+    }
+
+    /// Rejeita negociações atrasadas (ex.: resposta de um offer já substituído).
+    fn reject_stale_negotiation(&self, negotiation_id: u64) -> Result<(), TransportError> {
+        let active = self.negotiation_id.load(Ordering::Acquire);
+        if negotiation_id < active {
+            log::debug!(
+                "peer {}: negociação {negotiation_id} ignorada (ativa {active})",
+                self.peer_id
+            );
+            return Err(TransportError::InvalidState {
+                operacao: "negociação SDP".to_owned(),
+                detalhe: format!("id {negotiation_id} é mais antigo que o ativo {active}"),
+            });
+        }
+        Ok(())
+    }
+
+    fn advance_negotiation(&self, negotiation_id: u64) {
+        self.negotiation_id
+            .fetch_max(negotiation_id, Ordering::AcqRel);
+    }
+
+    /// Limpa todo o estado ligado à descrição remota atual.
+    async fn reset_remote_negotiation(&self) {
+        self.remote_description_set.store(false, Ordering::Release);
+        *self.remote_ufrag.lock().await = None;
+        self.pending_candidates.lock().await.clear();
     }
 
     /// Envia um pacote Opus já codificado para este peer.
@@ -273,8 +381,13 @@ impl PeerLink {
     /// Envia uma mensagem de controle pelo DataChannel. Retorna `false` se o
     /// canal ainda não estiver disponível.
     pub async fn send_control(&self, message: &ControlMessage) -> Result<bool, TransportError> {
-        let guard = self.shared.control.lock().await;
-        let Some(channel) = guard.as_ref() else {
+        // Clona o Arc e libera o guard ANTES de esperar o send: segurar o mutex
+        // durante o await bloquearia o handler que substitui o DataChannel.
+        let channel = {
+            let guard = self.shared.control.lock().await;
+            guard.as_ref().cloned()
+        };
+        let Some(channel) = channel else {
             return Ok(false);
         };
 
@@ -291,6 +404,8 @@ impl PeerLink {
         let _ = self.pc.close().await;
         self.shared.connected.store(false, Ordering::Release);
         self.shared.control_ready.store(false, Ordering::Release);
+        self.reset_remote_negotiation().await;
+        self.shared.gathered_candidates.lock().await.clear();
     }
 }
 
@@ -303,15 +418,19 @@ struct TransportHandler {
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for TransportHandler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
-        // O rtc 0.21 não emite o sentinela de fim de coleta por conta própria;
-        // acumular os candidatos deixaria a conexão sem nenhum par. Envia cada
-        // candidato assim que é coletado (trickle ICE).
+        // Trickle ICE: cada candidato é enviado assim que é coletado. O fallback
+        // `IceGatheringDone` é emitido quando a coleta termina (ver abaixo).
         if event.candidate.address.is_empty() {
             return;
         }
 
         match event.candidate.to_json() {
             Ok(candidate) => {
+                self.shared
+                    .gathered_candidates
+                    .lock()
+                    .await
+                    .push(candidate.clone());
                 let _ = self.event_tx.send(TransportEvent::LocalIceCandidate {
                     peer_id: self.peer_id,
                     candidate,
@@ -324,6 +443,35 @@ impl PeerConnectionEventHandler for TransportHandler {
                 );
             }
         }
+    }
+
+    async fn on_ice_candidate_error(&self, event: RTCPeerConnectionIceErrorEvent) {
+        log::warn!(
+            "peer {}: erro ao coletar candidato ICE (url={}, code={}, texto={})",
+            self.peer_id,
+            if event.url.is_empty() {
+                "<none>"
+            } else {
+                event.url.as_str()
+            },
+            event.error_code,
+            event.error_text
+        );
+    }
+
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state != RTCIceGatheringState::Complete {
+            return;
+        }
+
+        let candidates = {
+            let mut gathered = self.shared.gathered_candidates.lock().await;
+            std::mem::take(&mut *gathered)
+        };
+        let _ = self.event_tx.send(TransportEvent::IceGatheringDone {
+            peer_id: self.peer_id,
+            candidates,
+        });
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
@@ -427,46 +575,41 @@ fn spawn_data_channel_reader(
     });
 }
 
-/// Compatibilidade com o WIP anterior de `main.rs`. A implementação real da
-/// malha está em `MeshTransport`; esta estrutura é mantida apenas como API
-/// mínima de criação de uma `PeerConnection` isolada.
-pub struct WebRtcPeer {
-    pub peer_connection: Arc<dyn PeerConnection>,
+/// Extrai o `ice-ufrag` remoto do SDP para validar a geração dos candidatos.
+fn sdp_ice_ufrag(sdp: &str) -> Option<String> {
+    sdp.lines().find_map(|line| {
+        line.strip_prefix("a=ice-ufrag:")
+            .map(str::trim)
+            .filter(|ufrag| !ufrag.is_empty())
+            .map(str::to_owned)
+    })
 }
 
-impl WebRtcPeer {
-    pub async fn new() -> anyhow::Result<Self> {
-        let config = RTCConfigurationBuilder::default()
-            .with_ice_servers(vec![webrtc::peer_connection::RTCIceServer {
-                urls: vec!["stun:stun.cloudflare.com:3478".to_owned()],
-                ..Default::default()
-            }])
-            .build();
-        let peer_connection = PeerConnectionBuilder::new()
-            .with_configuration(config)
-            .with_udp_addrs(vec!["0.0.0.0:0"])
-            .build()
-            .await?;
-
-        Ok(Self {
-            peer_connection: Arc::new(peer_connection),
-        })
-    }
-
-    pub async fn create_offer(&self) -> anyhow::Result<RTCSessionDescription> {
-        let offer = self.peer_connection.create_offer(None).await?;
-        self.peer_connection
-            .set_local_description(offer.clone())
-            .await?;
-        Ok(offer)
-    }
-
-    pub async fn handle_answer(&self, answer: RTCSessionDescription) -> anyhow::Result<()> {
-        self.peer_connection.set_remote_description(answer).await?;
-        Ok(())
+/// Candidatos sem ufrag são aceitos (algumas implementações omitem o campo);
+/// quando informado, o ufrag precisa ser o da descrição remota ativa.
+fn ufrag_matches(active: Option<&str>, candidate: Option<&str>) -> bool {
+    match (active, candidate) {
+        (Some(active), Some(candidate)) => active == candidate,
+        _ => true,
     }
 }
 
-pub async fn peer_builder() -> anyhow::Result<WebRtcPeer> {
-    WebRtcPeer::new().await
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extrai_ufrag_do_sdp() {
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\na=ice-ufrag:abc123\r\na=ice-pwd:xyz\r\n";
+        assert_eq!(sdp_ice_ufrag(sdp).as_deref(), Some("abc123"));
+        assert_eq!(sdp_ice_ufrag("v=0\r\na=ice-pwd:xyz\r\n"), None);
+    }
+
+    #[test]
+    fn ufrag_antigo_e_rejeitado() {
+        assert!(ufrag_matches(Some("novo"), Some("novo")));
+        assert!(!ufrag_matches(Some("novo"), Some("antigo")));
+        assert!(ufrag_matches(Some("novo"), None));
+        assert!(ufrag_matches(None, Some("qualquer")));
+    }
 }

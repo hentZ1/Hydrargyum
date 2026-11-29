@@ -19,13 +19,27 @@ use sha2::{Digest, Sha256};
 
 /// Extrai o host de uma URL `ws://`/`wss://` para gerar o SAN do certificado.
 pub fn host_from_rendezvous_url(url: &str) -> Option<String> {
-    let authority = url.split_once("://")?.1;
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("ws") && !scheme.eq_ignore_ascii_case("wss") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
     let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split_once(']')?.0
+        let (host, suffix) = rest.split_once(']')?;
+        if !suffix.is_empty() && !suffix.starts_with(':') {
+            return None;
+        }
+        host
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        host
     } else {
         authority
-            .rsplit_once(':')
-            .map_or(authority, |(host, _)| host)
     };
     (!host.is_empty()).then(|| host.to_owned())
 }
@@ -118,8 +132,14 @@ impl ServerCertVerifier for PinnedVerifier {
         if digest.as_slice() == self.fingerprint {
             Ok(ServerCertVerified::assertion())
         } else {
+            let received: String = digest
+                .as_slice()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            log::warn!("TLS: impressão do servidor {received} não corresponde à fixada no convite");
             Err(RustlsError::InvalidCertificate(
-                rustls::CertificateError::BadEncoding,
+                rustls::CertificateError::ApplicationVerificationFailure,
             ))
         }
     }

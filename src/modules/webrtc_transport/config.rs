@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::configuration::RTCIceTransportPolicy;
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MediaEngine};
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
@@ -69,8 +70,51 @@ impl TransportConfig {
     pub fn loopback() -> Self {
         Self {
             ice_servers: Vec::new(),
+            // Evita vazar candidatos host de todas as interfaces em testes.
+            udp_bind: "127.0.0.1:0".to_owned(),
             ..Self::default()
         }
+    }
+
+    /// Verdadeiro se algum servidor TURN da configuração possui credenciais.
+    pub fn has_authenticated_turn(&self) -> bool {
+        self.ice_servers.iter().any(|server| {
+            !server.username.is_empty()
+                && !server.credential.is_empty()
+                && server
+                    .urls
+                    .iter()
+                    .any(|url| url.starts_with("turn:") || url.starts_with("turns:"))
+        })
+    }
+
+    /// Valida combinações de configuração que não podem funcionar.
+    ///
+    /// Em particular, `RTCIceTransportPolicy::Relay` sem um TURN autenticado
+    /// não gera nenhum candidato utilizável e a conexão travaria até o timeout.
+    pub fn validate_ice_config(&self) -> Result<(), TransportError> {
+        if self.ice_transport_policy == Some(RTCIceTransportPolicy::Relay)
+            && !self.has_authenticated_turn()
+        {
+            return Err(TransportError::InvalidState {
+                operacao: "configuração ICE".to_owned(),
+                detalhe: "política Relay exige ao menos um servidor TURN com usuário e credencial"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Constrói a configuração WebRTC com as URLs e a política atuais.
+    ///
+    /// Usada tanto na criação quanto em `set_configuration` (atualização de
+    /// credenciais ICE recebidas do Rendezvous).
+    pub fn rtc_configuration(&self) -> rtc::peer_connection::configuration::RTCConfiguration {
+        let mut builder = RTCConfigurationBuilder::new().with_ice_servers(self.ice_servers.clone());
+        if let Some(policy) = self.ice_transport_policy {
+            builder = builder.with_ice_transport_policy(policy);
+        }
+        builder.build()
     }
 
     /// Força o uso apenas de candidatos de relay (TURN).
@@ -173,6 +217,30 @@ mod tests {
             )
             .expect("turns válido");
         assert_eq!(config.ice_servers.len(), 2);
+    }
+
+    #[test]
+    fn loopback_usa_apenas_loopback_e_sem_servidores() {
+        let config = TransportConfig::loopback();
+        assert_eq!(config.udp_bind, "127.0.0.1:0");
+        assert!(config.ice_servers.is_empty());
+    }
+
+    #[test]
+    fn relay_sem_turn_e_rejeitado() {
+        let config = TransportConfig::loopback().force_relay();
+        assert!(config.validate_ice_config().is_err());
+        assert!(!config.has_authenticated_turn());
+    }
+
+    #[test]
+    fn relay_com_turn_e_aceito() {
+        let config = TransportConfig::loopback()
+            .with_turn("turn:turn.example.com:3478", "alice", "segredo")
+            .expect("TURN válido")
+            .force_relay();
+        assert!(config.has_authenticated_turn());
+        assert!(config.validate_ice_config().is_ok());
     }
 
     #[test]

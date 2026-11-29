@@ -15,6 +15,8 @@ use crate::ui::session_error;
 use crate::upnp;
 
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tempo extra para recolher a task depois de `abort()`.
+const ABORT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Dados da tela de entrada para criar uma chamada.
 #[derive(Deserialize)]
@@ -165,6 +167,15 @@ pub async fn create_call(
     let mut settings = AppSettings::load();
     let name = display_name(request.name);
 
+    // Validação cedo: se o usuário deixou o placeholder ou uma URL inválida,
+    // falha antes de abrir portas no roteador.
+    let configured = settings.advertise_url_or_default();
+    if !configured.is_empty() {
+        crate::config::validate_advertise_url(&configured)?;
+    }
+
+    // UPnP acontece FORA do `join_lock` (que só é tomado em `start_session`):
+    // uma chamada SOAP lenta não pode bloquear entrada/saída de chamadas.
     if settings.auto_upnp_or_default() {
         let result = upnp::upnp_add_mapping().await;
         if result.success {
@@ -250,7 +261,9 @@ pub async fn copy_invite(state: State<'_, AppState>) -> Result<String, String> {
 /// Encerra a chamada e remove o mapeamento UPnP se houver.
 #[tauri::command]
 pub async fn leave_call(state: State<'_, AppState>) -> Result<(), String> {
-    let _join_guard = state.join_lock.lock().await;
+    // Mantém o lock apenas durante o encerramento da tarefa, para que outra
+    // chamada não comece enquanto a anterior ainda está sendo desligada.
+    let join_guard = state.join_lock.lock().await;
 
     let active = {
         let mut guard = state
@@ -260,15 +273,28 @@ pub async fn leave_call(state: State<'_, AppState>) -> Result<(), String> {
         guard.take()
     };
 
-    if let Some(active) = active {
+    if let Some(mut active) = active {
         active.shutdown.request();
-        if tokio::time::timeout(LEAVE_TIMEOUT, active.task)
+        // Não move o handle para o timeout: se ele expirar, ainda é preciso
+        // abortar a task, senão ela fica órfã após o handle ser descartado.
+        if tokio::time::timeout(LEAVE_TIMEOUT, &mut active.task)
             .await
             .is_err()
         {
-            log::warn!("a sessão não encerrou em {LEAVE_TIMEOUT:?}");
+            log::warn!("a sessão não encerrou em {LEAVE_TIMEOUT:?}; abortando a task");
+            active.task.abort();
+            if tokio::time::timeout(ABORT_DRAIN_TIMEOUT, &mut active.task)
+                .await
+                .is_err()
+            {
+                log::warn!("a task da sessão não respondeu ao abort");
+            }
         }
+        active.finished.store(true, Ordering::SeqCst);
     }
+
+    // UPnP é rede externa: solta o lock antes de mexer no roteador.
+    drop(join_guard);
 
     let settings = AppSettings::load();
     if settings.auto_upnp_or_default() {

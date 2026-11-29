@@ -42,6 +42,9 @@ pub enum TransportError {
     #[error("conexão encerrada: {contexto}")]
     Closed { contexto: String },
 
+    #[error("peer {peer_id} não possui link na malha")]
+    PeerNotFound { peer_id: String },
+
     #[error("estado inválido: {operacao} — {detalhe}")]
     InvalidState { operacao: String, detalhe: String },
 }

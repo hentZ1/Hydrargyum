@@ -23,16 +23,35 @@ pub struct AppSettings {
 
 impl AppSettings {
     /// Carrega do disco, retornando padrão se não existir.
+    ///
+    /// Um JSON corrompido é sinalizado no log e o arquivo **não** é sobrescrito
+    /// aqui: assim o conteúdo original continua disponível para recuperação.
     pub fn load() -> Self {
-        match config_path() {
-            Some(path) => {
-                if let Ok(text) = fs::read_to_string(&path) {
-                    serde_json::from_str(&text).unwrap_or_default()
-                } else {
-                    Self::default()
-                }
+        let Some(path) = config_path() else {
+            return Self::default();
+        };
+
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(error) => {
+                log::warn!(
+                    "não foi possível ler {}: {error}; usando configurações padrão",
+                    path.display()
+                );
+                return Self::default();
             }
-            None => Self::default(),
+        };
+
+        match serde_json::from_str(&text) {
+            Ok(settings) => settings,
+            Err(error) => {
+                log::warn!(
+                    "configuração corrompida em {} ({error}); arquivo preservado, usando padrões até o próximo salvamento",
+                    path.display()
+                );
+                Self::default()
+            }
         }
     }
 
@@ -47,12 +66,15 @@ impl AppSettings {
         fs::write(&path, text).map_err(|e| e.to_string())
     }
 
-    /// Retorna a URL anunciada, ou o padrão embutido se não configurada.
+    /// Retorna a URL anunciada. Placeholders (`wss://SEU_IP_PUBLICO:9000`) e
+    /// campos vazios são tratados como "não configurado": devolvem `""` para
+    /// que a validação falhe cedo com uma mensagem acionável.
     pub fn advertise_url_or_default(&self) -> String {
         self.advertise_url
             .as_deref()
-            .filter(|v| !v.is_empty())
-            .unwrap_or(super::config::DEFAULT_ADVERTISE_URL)
+            .filter(|value| !super::config::is_placeholder_advertise_url(value))
+            .unwrap_or("")
+            .trim()
             .to_owned()
     }
 

@@ -164,11 +164,26 @@ sudo nano /etc/turnserver.conf
 
 Ajuste pelo menos:
 
-- `user=hydrargyum:CHANGE_ME`: troque por uma senha longa e aleatória;
+- `static-auth-secret=CHANGE_ME`: use o **mesmo segredo** configurado no
+  Rendezvous (`HYDRARGYUM_TURN_SECRET`). Não adicione `user=...`: o servidor
+  Rendezvous entrega credenciais temporárias pela TURN REST API, com `lt-cred-mech`
+  e `use-auth-secret` (usuário `exp:hydrargyum`, senha em base64 de HMAC-SHA1);
 - `realm=turn.example.com`: use o seu domínio;
 - `external-ip=203.0.113.10`: use o IP público da VPS. Se ela estiver atrás de
   NAT, use `PUBLICO/PRIVADO`, por exemplo `203.0.113.10/10.0.0.10`;
 - a faixa `min-port`/`max-port` deve estar liberada no firewall.
+
+O Rendezvous precisa das variáveis do servidor para distribuir as credenciais:
+
+```bash
+HYDRARGYUM_TURN_URL='turn:turn.example.com:3478?transport=udp' \
+HYDRARGYUM_TURN_SECRET='MESMO_VALOR_DE_static-auth-secret' \
+  hydrargyum-rendezvous --config /etc/hydrargyum/rendezvous.json
+```
+
+Elas também podem ir no arquivo JSON (`turn_url`, `turn_secret`). O cliente
+recebe as credenciais junto com a configuração ICE; não há usuário ou senha
+fixos na interface.
 
 Habilite o serviço no Debian/Ubuntu:
 
@@ -179,10 +194,13 @@ sudo systemctl status coturn --no-pager
 sudo journalctl -u coturn -n 80 --no-pager
 ```
 
-Teste a alocação UDP com o utilitário que acompanha o coturn:
+Teste a alocação UDP com uma credencial REST gerada como o Rendezvous faz:
 
 ```bash
-turnutils_uclient -u hydrargyum -w 'SUA_SENHA' turn.example.com
+SEGREDO='MESMO_VALOR_DE_static-auth-secret'
+USUARIO="$(( $(date +%s) + 3600 )):hydrargyum"
+SENHA="$(printf '%s' "$USUARIO" | openssl dgst -sha1 -hmac "$SEGREDO" -binary | base64 -w0)"
+turnutils_uclient -u "$USUARIO" -w "$SENHA" turn.example.com
 ```
 
 Se ele alocar um relay, o TURN está funcional. Para testar `turns:`, consulte
@@ -207,11 +225,24 @@ porta 9000: o Rendezvous deve ficar acessível apenas pelo Caddy local.
 
 ## 5. Configurar o cliente
 
-Antes de abrir a interface, configure a URL pública do Rendezvous:
+O app desktop **não usa variáveis de ambiente para sinalização**. Tudo é feito
+em **Configurações**:
 
-```bash
-HYDRARGYUM_RENDEZVOUS_URL='wss://rendezvous.example.com' cargo run
-```
+- **URL anunciada:** informe `wss://IP_PUBLICO:9000` (ou um domínio público com
+  a porta encaminhada até o host). O botão **Detectar IP público** preenche o IP;
+  o placeholder `wss://SEU_IP_PUBLICO:9000` é tratado como "não configurado" e
+  falha com mensagem acionável antes de abrir a chamada.
+- **UPnP automático:** ative para que o host tente abrir a porta no roteador e
+  anuncie a porta externa escolhida por ele. O teste de UPnP é temporário: ele
+  remove o mapeamento ao final e não deixa uma URL apontando para porta fechada.
+
+O host sobe o próprio Rendezvous em `0.0.0.0:9000` com **TLS autoassinado gerado
+a cada chamada**. A impressão digital do certificado vai no convite (formato v2)
+e o convidado confia apenas nela. A URL anunciada precisa ser alcançável pela
+máquina do convidado: encaminhe a porta 9000 até o host ou use um túnel TCP.
+O Caddyfile com `reverse_proxy` deste guia é para o binário Rendezvous
+standalone; ele **não** serve para o modo embutido do desktop, porque termina
+TLS com outro certificado e a fixação falharia.
 
 Na interface Tauri:
 
@@ -223,45 +254,24 @@ O TURN é configurado no servidor (`HYDRARGYUM_TURN_URL` e
 `HYDRARGYUM_TURN_SECRET`) e entregue aos clientes junto com a configuração de
 ICE; a interface não pede URL, usuário ou senha do TURN.
 
-Para que o sinalizador parta da própria máquina do host, use
-`HYDRARGYUM_ADVERTISE_URL` no lugar de `HYDRARGYUM_RENDEZVOUS_URL`. Nesse modo o
-app sobe o Rendezvous localmente (padrão `0.0.0.0:9000`, ajustável por
-`HYDRARGYUM_HOST_BIND`) com **TLS autoassinado gerado a cada chamada**. A
-impressão digital do certificado vai no convite (formato v2) e o convidado confia
-apenas nela — não há CA, domínio ou proxy externo na sinalização.
-
-```bash
-HYDRARGYUM_ADVERTISE_URL='wss://host.exemplo.com' cargo run
-```
-
-O servidor embutido também lê `HYDRARGYUM_TURN_URL` e
-`HYDRARGYUM_TURN_SECRET`, se definidos, e entrega as credenciais aos clientes.
-
-Sem configurar nada, em debug o app anuncia o IP da LAN (`wss://IP:9000`). A URL
-anunciada precisa chegar até a máquina do host; use encaminhamento de porta ou
-um túnel TCP transparente. O Caddyfile com `reverse_proxy` deste guia **não**
-serve nesse modo: ele termina TLS com outro certificado e a fixação falha.
-
-O convidado só precisa do texto `hydrargyum://...`.
-
 Alternativas de transporte TURN:
 
 - `turn:turn.example.com:3478?transport=tcp` — útil quando UDP é bloqueado;
 - `turns:turn.example.com:5349?transport=tcp` — TURN sobre TLS, se configurado.
 
-Pela CLI:
+Pela CLI, o `--server` deve ser `wss://` e é validado antes de abrir a sessão.
+As credenciais TURN temporárias vêm do Rendezvous configurado acima:
 
 ```bash
-HYDRARGYUM_TURN_PASSWORD='SUA_SENHA' cargo run -p hydrargyum --release --bin hydrargyum -- \
+cargo run -p hydrargyum --release --bin hydrargyum -- \
   --server wss://rendezvous.example.com \
   --room reuniao-... \
-  --name Alice \
-  --turn 'turn:turn.example.com:3478?transport=udp' \
-  --turn-user hydrargyum
+  --name Alice
 ```
 
-A variável de ambiente evita que a senha apareça na lista de processos. Se usar
-`--turn-password`, ela fica visível em `ps`.
+`--turn`/`--turn-user`/`--turn-password` existem apenas para um servidor TURN
+estático separado (veja `--help`); não são necessários com a configuração REST
+API deste guia.
 
 ## 6. Verificar a chamada
 
@@ -271,11 +281,10 @@ A variável de ambiente evita que a senha apareça na lista de processos. Se usa
 3. Para ver candidatos ICE e TURN:
 
    ```bash
-   HYDRARGYUM_TURN_PASSWORD='SUA_SENHA' RUST_LOG=hydrargyum=debug,rtc_ice=debug \
+   RUST_LOG=hydrargyum=debug,rtc_ice=debug \
      cargo run -p hydrargyum --bin hydrargyum -- \
      --server wss://rendezvous.example.com \
-     --room reuniao-... --name Alice \
-     --turn 'turn:turn.example.com:3478?transport=udp' --turn-user hydrargyum
+     --room reuniao-... --name Alice
    ```
 
    Procure candidatos com tipo `relay` nos logs. O TURN é fallback: se a conexão
@@ -303,10 +312,13 @@ arquivos.
 ## 8. Segurança e limitações
 
 - O Rendezvous não tem autenticação. Qualquer pessoa que saiba a URL e o nome da
-  sala pode tentar entrar. Use TLS, nomes de sala aleatórios e mantenha a porta
-  9000 fechada.
-- As credenciais TURN são estáticas neste exemplo. Use uma senha forte e
-  rotacione-a; não há integração com TURN REST API/credenciais temporárias.
+  sala pode tentar entrar. Use TLS e nomes de sala aleatórios. No servidor
+  standalone publicado via Caddy, mantenha a porta 9000 fechada na internet;
+  no modo hospedado pelo desktop, a porta anunciada precisa estar alcançável
+  (encaminhamento/UPnP).
+- As credenciais TURN são temporárias: o Rendezvous gera usuário `exp:hydrargyum`
+  e assina com HMAC-SHA1 usando `HYDRARGYUM_TURN_SECRET` (TURN REST API). Use um
+  segredo forte e mantenha `static-auth-secret` do coturn idêntico a ele.
 - O TURN pode ser abusado para relay de tráfego. Monitore banda e limite o acesso
   no firewall. `no-multicast-peers` reduz alguns usos indevidos.
 - O relay TURN aumenta latência e custo de banda. Para salas maiores, o próximo

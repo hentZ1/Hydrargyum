@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 /// Prefixo de rede usado para decidir quais proxies são confiáveis e para
@@ -91,7 +91,7 @@ impl Default for RendezvousConfig {
         Self {
             bind: SocketAddr::from(([127, 0, 0, 1], 9000)),
             trusted_proxies: vec![
-                IpPrefix::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), 8),
+                IpPrefix::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32),
                 IpPrefix::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 128),
             ],
             max_rooms_per_ip: 30,
@@ -133,7 +133,38 @@ impl RendezvousConfig {
             config.apply_file(file)?;
         }
         config.apply_env()?;
+        config.validate()?;
         Ok(config)
+    }
+
+    /// Rejeita valores que fariam `tokio::time::interval` entrar em panic ou
+    /// que desativariam a expiração/limites por engano.
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.ping_interval >= Duration::from_secs(1),
+            "HYDRARGYUM_PING_INTERVAL_SECONDS deve ser >= 1"
+        );
+        ensure!(
+            self.pong_misses >= 1,
+            "HYDRARGYUM_PONG_MISSES deve ser >= 1"
+        );
+        ensure!(
+            self.room_ttl >= Duration::from_secs(5),
+            "HYDRARGYUM_ROOM_TTL_SECONDS deve ser >= 5"
+        );
+        ensure!(
+            self.max_rooms_per_ip > 0 && self.max_connections_per_minute > 0,
+            "limites de salas/conexões devem ser > 0"
+        );
+        match (&self.turn_url, &self.turn_secret) {
+            (Some(url), Some(_)) => ensure!(
+                url.starts_with("turn:") || url.starts_with("turns:"),
+                "HYDRARGYUM_TURN_URL deve usar turn: ou turns:"
+            ),
+            (None, None) => {}
+            _ => anyhow::bail!("TURN exige URL e segredo configurados juntos"),
+        }
+        Ok(())
     }
 
     fn apply_file(&mut self, file: ConfigFile) -> Result<()> {

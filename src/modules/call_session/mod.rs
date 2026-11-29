@@ -7,7 +7,7 @@ pub mod audio_bridge;
 pub mod host;
 pub mod membership;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +24,6 @@ use crate::modules::protocol::{
 use crate::modules::signaling::tls::{generate_host_tls, host_from_rendezvous_url};
 use crate::modules::signaling::{
     RendezvousConfig, RendezvousServer, SignalingClient, SignalingError, SignalingEvent,
-    wait_registered,
 };
 use crate::modules::webrtc_transport::{
     MeshTransport, OutboundSignal, TransportConfig, TransportError, TransportEvent,
@@ -272,6 +271,10 @@ pub struct CallSession {
     status_tx: watch::Sender<SessionStatus>,
     last_claim_attempt: Option<(u64, Instant)>,
     pending_webrtc_signals: Vec<(PeerId, SignalPayload)>,
+    /// Evita reconexões concorrentes disparadas por vários eventos de queda.
+    reconnecting: bool,
+    /// Último ICE restart por peer, usado como cooldown antes de descartar o link.
+    ice_restarts: HashMap<PeerId, Instant>,
 }
 
 impl CallSession {
@@ -343,7 +346,7 @@ impl CallSession {
             .or_else(|| (!config.rendezvous_url.is_empty()).then(|| config.rendezvous_url.clone()))
             .unwrap_or_default();
 
-        let (signaling, mut signaling_rx) = if let Some(fingerprint) = config.tls_fingerprint {
+        let (mut signaling, signaling_rx) = if let Some(fingerprint) = config.tls_fingerprint {
             SignalingClient::connect_pinned(
                 &rendezvous_url,
                 &config.room,
@@ -373,7 +376,9 @@ impl CallSession {
             .await?
         };
 
-        let existing = match wait_registered(&mut signaling_rx, config.signaling_timeout).await {
+        // `wait_registered` observa um canal separado: `IceConfig` e relays
+        // que chegam junto com o Registered não são descartados.
+        let existing = match signaling.wait_registered(config.signaling_timeout).await {
             Ok(peers) => peers,
             // O Rendezvous também limita a sala por DoS. Para a aplicação, a
             // falha tem o mesmo significado da rejeição feita pelo host.
@@ -394,7 +399,13 @@ impl CallSession {
         }
 
         let (audio, audio_rx) = if config.enable_audio {
-            let (audio, rx) = audio_bridge::AudioBridge::start()?;
+            // A inicialização do dispositivo espera até 5 s pelo worker de
+            // áudio; mantê-la na thread async travaria o loop de sinalização.
+            let (audio, rx) = tokio::task::spawn_blocking(audio_bridge::AudioBridge::start)
+                .await
+                .map_err(|error| {
+                    SessionError::Rendezvous(format!("thread de áudio falhou: {error}"))
+                })??;
             (audio, Some(rx))
         } else {
             (audio_bridge::AudioBridge::disabled(), None)
@@ -460,6 +471,8 @@ impl CallSession {
             status_tx,
             last_claim_attempt: None,
             pending_webrtc_signals: Vec::new(),
+            reconnecting: false,
+            ice_restarts: HashMap::new(),
             _rendezvous_server: rendezvous_server,
         };
 
@@ -589,14 +602,18 @@ impl CallSession {
         match event {
             SignalingEvent::Registered { .. } => {}
             SignalingEvent::IceConfig { ice_servers } => {
-                self.config.transport.ice_servers = ice_servers
+                let ice_servers: Vec<_> = ice_servers
                     .into_iter()
                     .map(|server| server.into_rtc())
                     .collect();
-                log::debug!(
-                    "IceConfig recebido: {} servidor(es) ICE",
-                    self.config.transport.ice_servers.len()
-                );
+                log::debug!("IceConfig recebido: {} servidor(es) ICE", ice_servers.len());
+                // O MeshTransport guarda sua própria cópia da configuração e é
+                // quem cria os PeerLinks: atualizar só `self.config` descarta
+                // as credenciais TURN temporárias do Rendezvous.
+                self.config.transport.ice_servers = ice_servers.clone();
+                if let Err(error) = self.mesh.update_ice_servers(ice_servers).await {
+                    log::warn!("falha ao aplicar IceConfig na malha: {error}");
+                }
             }
             SignalingEvent::PeerJoined {
                 peer_id,
@@ -616,6 +633,7 @@ impl CallSession {
                     SignalPayload::Offer { .. }
                         | SignalPayload::Answer { .. }
                         | SignalPayload::IceCandidate { .. }
+                        | SignalPayload::IceCandidates { .. }
                 );
                 if webrtc_signal && self.membership.member(from).is_none() {
                     // Antes do JoinAccepted o roster local ainda não é
@@ -648,13 +666,64 @@ impl CallSession {
             }
             SignalingEvent::Error { code, message } => {
                 log::warn!("rendezvous: {code}: {message}");
-                return Err(SessionError::SignalingClosed(message));
+                match code {
+                    crate::modules::protocol::ErrorCode::RoomFull => {
+                        return Err(SessionError::JoinRejected(RejectReason::RoomFull));
+                    }
+                    // Um erro transitório do Rendezvous não deve derrubar a
+                    // chamada: as conexões de mídia são independentes dele.
+                    _ => {
+                        if !self.recover_signaling(message.clone()).await? {
+                            return Err(SessionError::SignalingClosed(message));
+                        }
+                    }
+                }
             }
             SignalingEvent::Closed { reason } => {
-                return Err(SessionError::SignalingClosed(reason));
+                if !self.recover_signaling(reason.clone()).await? {
+                    return Err(SessionError::SignalingClosed(reason));
+                }
             }
         }
         Ok(())
+    }
+
+    /// Reconecta ao Rendezvous com backoff. O canal de eventos é preservado;
+    /// apenas os tasks de leitura/escrita do WebSocket são recriados.
+    /// Retorna `true` quando a sessão pode continuar.
+    async fn recover_signaling(&mut self, reason: String) -> Result<bool, SessionError> {
+        if self.reconnecting {
+            log::debug!("reconexão de sinalização já em andamento; ignorando {reason}");
+            return Ok(true);
+        }
+        self.reconnecting = true;
+        for attempt in 1..=3 {
+            tokio::time::sleep(Duration::from_millis(250 << (attempt - 1))).await;
+            match self
+                .signaling
+                .reconnect(self.config.signaling_timeout)
+                .await
+            {
+                Ok(_peers) => {
+                    log::info!("sinalização reconectada na tentativa {attempt}");
+                    if !self.membership.admitted() {
+                        // O host precisa continuar recebendo nossos pedidos de
+                        // admissão após o registro no novo socket.
+                        self.signaling.broadcast(&SignalPayload::JoinRequest {
+                            peer_id: self.peer_id,
+                            display_name: self.config.display_name.clone(),
+                        })?;
+                    }
+                    self.reconnecting = false;
+                    return Ok(true);
+                }
+                Err(error) => {
+                    log::warn!("reconexão de sinalização falhou ({attempt}/3): {error}");
+                }
+            }
+        }
+        self.reconnecting = false;
+        Ok(false)
     }
 
     async fn on_membership_signal(
@@ -1191,21 +1260,53 @@ impl CallSession {
             return Ok(());
         }
 
-        // Timeout de conexão ICE: peers que não conseguiram estabelecer
-        // conexão dentro do prazo falham com IceTimeout.
+        // Um peer com NAT ruim não pode encerrar a chamada de todos: primeiro
+        // tentamos ICE restart; se falhar de novo, descartamos apenas aquele
+        // link e deixamos o timeout de liveness do host remover o participante.
         let timed_out = self
             .mesh
             .peers_with_connection_timeout(ICE_CONNECTION_TIMEOUT)
             .await;
         for peer_id in timed_out {
-            log::warn!(
-                "peer {peer_id}: conexão ICE não estabelecida em {:?}",
-                ICE_CONNECTION_TIMEOUT
-            );
-            return Err(SessionError::Transport(TransportError::IceTimeout {
-                peer_id: peer_id.to_string(),
-                timeout: ICE_CONNECTION_TIMEOUT,
-            }));
+            let can_restart = self.ice_restarts.get(&peer_id).map_or(true, |last| {
+                now.duration_since(*last) >= ICE_CONNECTION_TIMEOUT
+            });
+
+            if can_restart && self.mesh.has_link(peer_id).await {
+                match self.mesh.restart_peer(peer_id).await {
+                    Ok(()) => {
+                        log::warn!(
+                            "peer {peer_id}: ICE não conectou em {:?}; reiniciando",
+                            ICE_CONNECTION_TIMEOUT
+                        );
+                        self.ice_restarts.insert(peer_id, now);
+                        continue;
+                    }
+                    Err(error) => {
+                        log::warn!("peer {peer_id}: falha ao reiniciar ICE: {error}");
+                    }
+                }
+            }
+
+            log::warn!("peer {peer_id}: descartando link após falha persistente de ICE");
+            self.ice_restarts.remove(&peer_id);
+            self.liveness.forget(peer_id);
+            if let Some(participant_id) = self.membership.participant_of(peer_id) {
+                self.audio_leave(participant_id);
+            }
+            self.mesh.remove_peer(peer_id).await;
+
+            if self.membership.is_host()
+                && let Some(roster) = self.membership.remove_as_host(peer_id)
+            {
+                self.signaling.broadcast(&SignalPayload::RosterUpdate {
+                    roster: roster.clone(),
+                })?;
+                self.mesh
+                    .broadcast_control(&ControlMessage::RosterSnapshot(roster))
+                    .await;
+            }
+            self.publish_status().await;
         }
 
         let Some(host_id) = self.membership.host_id() else {

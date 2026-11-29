@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rtc::rtp;
 use tokio::sync::{Mutex, mpsc};
-use webrtc::peer_connection::RTCIceCandidateInit;
+use webrtc::peer_connection::{RTCIceCandidateInit, RTCIceServer};
 
 use crate::modules::protocol::{ControlMessage, ParticipantId, PeerId, SignalPayload};
 
@@ -27,6 +27,13 @@ pub struct MeshTransport {
     links: Mutex<HashMap<PeerId, Arc<PeerLink>>>,
     outbound_tx: mpsc::UnboundedSender<OutboundSignal>,
     pending_candidates: Mutex<HashMap<PeerId, Vec<RTCIceCandidateInit>>>,
+    /// Candidatos já encaminhados por peer. Evita aplicar duas vezes o mesmo
+    /// candidato quando trickle ICE e o fallback `IceGatheringDone` se encontram.
+    seen_candidates: Mutex<HashMap<PeerId, HashSet<String>>>,
+    /// Serializa a construção por peer: `ensure_peer` pode ser chamado ao
+    /// mesmo tempo pelo loop da sessão e pelo relay de SDP, e dois
+    /// `PeerConnection`s para o mesmo peer causam glare/fechamento prematuro.
+    creating: Mutex<HashSet<PeerId>>,
 }
 
 impl MeshTransport {
@@ -49,6 +56,8 @@ impl MeshTransport {
                 links: Mutex::new(HashMap::new()),
                 outbound_tx,
                 pending_candidates: Mutex::new(HashMap::new()),
+                seen_candidates: Mutex::new(HashMap::new()),
+                creating: Mutex::new(HashSet::new()),
             },
             event_rx,
             outbound_rx,
@@ -67,6 +76,67 @@ impl MeshTransport {
         self.links.lock().await.contains_key(&peer_id)
     }
 
+    /// `true` se o link existe e a conexão foi estabelecida.
+    pub async fn is_connected(&self, peer_id: PeerId) -> bool {
+        self.link(peer_id)
+            .await
+            .is_some_and(|link| link.is_connected())
+    }
+
+    /// Substitui/funde os servidores ICE e aplica a nova configuração em todos
+    /// os links existentes. Nenhum mutex é mantido durante os awaits.
+    pub async fn update_ice_servers(
+        &mut self,
+        ice_servers: Vec<RTCIceServer>,
+    ) -> Result<(), TransportError> {
+        self.config.ice_servers = merge_ice_servers(&self.config.ice_servers, ice_servers);
+        self.config.validate_ice_config()?;
+
+        let links: Vec<Arc<PeerLink>> = {
+            let links = self.links.lock().await;
+            links.values().cloned().collect()
+        };
+
+        let mut first_error = None;
+        for link in links {
+            if let Err(error) = link.apply_configuration(&self.config).await {
+                log::warn!(
+                    "peer {}: falha ao atualizar configuração ICE: {error}",
+                    link.peer_id
+                );
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Reinicia o ICE de um peer e envia uma nova oferta pelo canal existente.
+    pub async fn restart_peer(&self, peer_id: PeerId) -> Result<(), TransportError> {
+        let link = self
+            .link(peer_id)
+            .await
+            .ok_or_else(|| TransportError::PeerNotFound {
+                peer_id: peer_id.to_string(),
+            })?;
+
+        let (negotiation_id, sdp) = link.restart_negotiation().await?;
+        let _ = self.outbound_tx.send(OutboundSignal {
+            to: peer_id,
+            payload: SignalPayload::Offer {
+                negotiation_id,
+                sdp,
+                participant_id: link.participant_id,
+            },
+        });
+        Ok(())
+    }
+
     /// Garante que existe um `PeerLink` para o peer. O lado com menor
     /// `PeerId` inicia a oferta; o outro apenas espera e responde.
     pub async fn ensure_peer(
@@ -78,29 +148,45 @@ impl MeshTransport {
             return Ok(());
         }
 
-        let mut links = self.links.lock().await;
-        if links.contains_key(&peer_id) {
-            return Ok(());
+        // Reserva a criação deste peer. O mutex `links` não é mantido durante
+        // o `await` de `PeerLink::new`, mas apenas uma tarefa constrói o link.
+        loop {
+            let mut creating = self.creating.lock().await;
+            if self.link(peer_id).await.is_some() {
+                return Ok(());
+            }
+            if creating.insert(peer_id) {
+                break;
+            }
+            drop(creating);
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
 
-        let link = match PeerLink::new(
+        let built = PeerLink::new(
             self.local_peer_id,
             peer_id,
             participant_id,
             &self.config,
             self.event_tx.clone(),
         )
-        .await
-        {
+        .await;
+
+        let link = match built {
             Ok(link) => Arc::new(link),
             Err(error) => {
-                log::warn!("peer {peer_id}: falha ao criar PeerConnection: {error}");
+                self.creating.lock().await.remove(&peer_id);
                 return Err(error);
             }
         };
 
-        links.insert(peer_id, Arc::clone(&link));
-        drop(links);
+        // Publica o link antes de liberar a reserva: outra tarefa não pode
+        // iniciar uma segunda PeerConnection no intervalo entre `remove` e
+        // `insert`.
+        {
+            let mut creating = self.creating.lock().await;
+            self.links.lock().await.insert(peer_id, Arc::clone(&link));
+            creating.remove(&peer_id);
+        }
 
         let pending = self
             .pending_candidates
@@ -179,26 +265,35 @@ impl MeshTransport {
             }
             SignalPayload::IceCandidate { candidate } => {
                 if let Some(link) = self.link(from).await {
-                    link.add_ice_candidate(candidate).await?;
+                    if self.mark_candidate_seen(from, &candidate).await
+                        && let Err(error) = link.add_ice_candidate(candidate).await
+                    {
+                        log::warn!("peer {from}: candidato ICE rejeitado: {error}");
+                    }
                 } else {
-                    self.pending_candidates
-                        .lock()
-                        .await
-                        .entry(from)
-                        .or_default()
-                        .push(candidate);
+                    self.queue_candidate(from, candidate).await;
                 }
                 Ok(true)
             }
             SignalPayload::IceCandidates { candidates } => {
-                if let Some(link) = self.link(from).await {
-                    for candidate in candidates {
-                        link.add_ice_candidate(candidate).await?;
+                let link = self.link(from).await;
+                for candidate in candidates {
+                    if !self.mark_candidate_seen(from, &candidate).await {
+                        continue;
                     }
-                } else {
-                    let mut pending = self.pending_candidates.lock().await;
-                    for candidate in candidates {
-                        pending.entry(from).or_default().push(candidate);
+
+                    if let Some(link) = &link {
+                        // Um candidato inválido não pode impedir os demais.
+                        if let Err(error) = link.add_ice_candidate(candidate).await {
+                            log::warn!("peer {from}: candidato ICE rejeitado: {error}");
+                        }
+                    } else {
+                        self.pending_candidates
+                            .lock()
+                            .await
+                            .entry(from)
+                            .or_default()
+                            .push(candidate);
                     }
                 }
                 Ok(true)
@@ -209,6 +304,27 @@ impl MeshTransport {
 
     async fn link(&self, peer_id: PeerId) -> Option<Arc<PeerLink>> {
         self.links.lock().await.get(&peer_id).cloned()
+    }
+
+    async fn mark_candidate_seen(&self, peer_id: PeerId, candidate: &RTCIceCandidateInit) -> bool {
+        let fingerprint = candidate_fingerprint(candidate);
+        self.seen_candidates
+            .lock()
+            .await
+            .entry(peer_id)
+            .or_default()
+            .insert(fingerprint)
+    }
+
+    async fn queue_candidate(&self, peer_id: PeerId, candidate: RTCIceCandidateInit) {
+        if self.mark_candidate_seen(peer_id, &candidate).await {
+            self.pending_candidates
+                .lock()
+                .await
+                .entry(peer_id)
+                .or_default()
+                .push(candidate);
+        }
     }
 
     /// Divide um pacote Opus codificado entre todas as tracks ativas.
@@ -271,6 +387,7 @@ impl MeshTransport {
     pub async fn remove_peer(&self, peer_id: PeerId) {
         let link = self.links.lock().await.remove(&peer_id);
         self.pending_candidates.lock().await.remove(&peer_id);
+        self.seen_candidates.lock().await.remove(&peer_id);
         if let Some(link) = link {
             link.close().await;
         }
@@ -285,7 +402,80 @@ impl MeshTransport {
             link.close().await;
         }
         self.pending_candidates.lock().await.clear();
+        self.seen_candidates.lock().await.clear();
     }
 }
 
+fn is_turn_server(server: &RTCIceServer) -> bool {
+    server
+        .urls
+        .iter()
+        .any(|url| url.starts_with("turn:") || url.starts_with("turns:"))
+}
+
+/// Mantém os servidores recebidos e acrescenta os antigos que ainda são úteis.
+/// Servidores com o mesmo conjunto de URLs são substituídos pelos novos (o que
+/// permite rotacionar credenciais de TURN).
+fn merge_ice_servers(existing: &[RTCIceServer], incoming: Vec<RTCIceServer>) -> Vec<RTCIceServer> {
+    let incoming_has_turn = incoming.iter().any(is_turn_server);
+    let mut merged = incoming;
+    for server in existing {
+        // Um novo TURN é autoritativo: descarta URLs de TURN obsoletas.
+        if incoming_has_turn && is_turn_server(server) {
+            continue;
+        }
+        if merged.iter().any(|candidate| candidate.urls == server.urls) {
+            continue;
+        }
+        merged.push(server.clone());
+    }
+    merged
+}
+
+fn candidate_fingerprint(candidate: &RTCIceCandidateInit) -> String {
+    format!(
+        "{}|{:?}|{:?}|{:?}",
+        candidate.candidate,
+        candidate.username_fragment,
+        candidate.sdp_mline_index,
+        candidate.sdp_mid
+    )
+}
+
 pub type InboundRtp = rtp::Packet;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ice_server(url: &str, username: &str) -> RTCIceServer {
+        RTCIceServer {
+            urls: vec![url.to_owned()],
+            username: username.to_owned(),
+            credential: "segredo".to_owned(),
+        }
+    }
+
+    #[test]
+    fn merge_substitui_mesma_url_e_mantem_stun() {
+        let stun = ice_server("stun:stun.example.com:3478", "");
+        let old_turn = ice_server("turn:turn.example.com:3478", "antigo");
+        let new_turn = ice_server("turn:turn.example.com:3478", "novo");
+
+        let merged = merge_ice_servers(&[stun.clone(), old_turn], vec![new_turn.clone()]);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|server| server.urls == stun.urls));
+        assert!(merged.iter().any(|server| server.username == "novo"));
+    }
+
+    #[test]
+    fn fingerprint_distingue_geracoes_de_ice() {
+        let mut candidate = RTCIceCandidateInit {
+            candidate: "candidate:1 1 udp 1 127.0.0.1 1000 typ host".to_owned(),
+            ..Default::default()
+        };
+        let first = candidate_fingerprint(&candidate);
+        candidate.username_fragment = Some("novo".to_owned());
+        assert_ne!(first, candidate_fingerprint(&candidate));
+    }
+}
