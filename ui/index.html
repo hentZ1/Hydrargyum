@@ -55,7 +55,20 @@
           <div><span class="label">Estado</span> <span id="call-state">Conectando...</span></div>
           <div><span class="label">Conectados</span> <span id="call-connected">0</span></div>
         </div>
-        <button id="copy-invite" class="flat hidden">Copiar convite</button>
+        <div id="invite-box" class="invite-box hidden">
+          <label for="call-invite">Código da chamada (convite)</label>
+          <textarea
+            id="call-invite"
+            rows="3"
+            readonly
+            spellcheck="false"
+            aria-label="Código da chamada para copiar"
+          ></textarea>
+          <div class="invite-actions">
+            <button id="copy-invite" class="flat">Copiar convite</button>
+            <span class="hint">Se o botão falhar, selecione e copie o texto acima.</span>
+          </div>
+        </div>
       </section>
 
       <!-- Aba de configurações -->

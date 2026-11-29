@@ -9,6 +9,8 @@ const el = {
   create: document.querySelector("#create"),
   join: document.querySelector("#join"),
   copyInvite: document.querySelector("#copy-invite"),
+  inviteBox: document.querySelector("#invite-box"),
+  callInvite: document.querySelector("#call-invite"),
   hangup: document.querySelector("#hangup"),
   status: document.querySelector("#status"),
   warning: document.querySelector("#tauri-warning"),
@@ -51,8 +53,9 @@ function setView(active) {
   el.hangup.disabled = !active || calling || hangingUp;
 
   const isHost = active && currentStatus?.host_id === currentStatus?.peer_id;
-  el.copyInvite.classList.toggle("hidden", !isHost);
-  el.copyInvite.disabled = calling || hangingUp;
+  const hasInvite = isHost && Boolean(el.callInvite.value.trim());
+  el.inviteBox.classList.toggle("hidden", !hasInvite);
+  el.copyInvite.disabled = calling || hangingUp || !hasInvite;
 }
 
 function renderParticipants(status) {
@@ -108,6 +111,7 @@ function renderStatus(status) {
     el.callConnected.textContent = "0";
     el.hostNotice.classList.add("hidden");
     el.hostNotice.textContent = "";
+    el.callInvite.value = "";
     renderParticipants(null);
     setView(false);
     return;
@@ -123,6 +127,7 @@ function renderStatus(status) {
       : "O host da chamada mudou.";
     el.hostNotice.textContent = msg;
     el.hostNotice.classList.remove("hidden");
+    el.callInvite.value = "";
   }
 
   setStatus(admitted ? "active" : "connecting", admitted ? "Na chamada" : "Conectando…");
@@ -132,6 +137,9 @@ function renderStatus(status) {
   el.callConnected.textContent = String(connected);
   renderParticipants(status);
   setView(true);
+
+  // O host precisa ver o convite em texto para poder compartilhar/copiar.
+  if (isHost && !el.callInvite.value) loadInvite();
 }
 
 const SAFE_ERRORS = [
@@ -193,18 +201,74 @@ async function startCall(kind) {
   }
 }
 
+async function loadInvite() {
+  if (!hasTauri || !currentStatus) return;
+  try {
+    const invite = await invoke("get_invite");
+    if (invite && currentStatus) el.callInvite.value = invite;
+    else el.callInvite.value = "";
+  } catch {
+    el.callInvite.value = "";
+  }
+  setView(Boolean(currentStatus));
+}
+
+async function writeClipboard(text) {
+  if (!text) return false;
+
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {}
+  }
+
+  // Fallback para WebViews que bloqueiam a Clipboard API.
+  const temp = document.createElement("textarea");
+  temp.value = text;
+  temp.setAttribute("readonly", "");
+  temp.style.position = "fixed";
+  temp.style.left = "-9999px";
+  temp.style.opacity = "0";
+  document.body.appendChild(temp);
+  temp.select();
+
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } catch {}
+  temp.remove();
+  return copied;
+}
+
 async function copyInvite() {
   if (!hasTauri || calling || hangingUp || !currentStatus) return;
+  if (!el.callInvite.value.trim()) await loadInvite();
 
+  const visibleInvite = el.callInvite.value.trim();
+  if (!visibleInvite) {
+    setStatus("error", "Convite indisponível");
+    return;
+  }
+
+  let copied = false;
   try {
     const invite = await invoke("copy_invite");
-    await navigator.clipboard.writeText(invite);
+    copied = await writeClipboard(invite || visibleInvite);
+  } catch {
+    copied = await writeClipboard(visibleInvite);
+  }
+
+  if (copied) {
+    el.callInvite.select();
     setStatus("active", "Convite copiado");
     setTimeout(() => {
       if (currentStatus?.admitted) setStatus("active", "Na chamada");
     }, 2000);
-  } catch (error) {
-    setStatus("error", friendlyError(error, "Não foi possível copiar o convite"));
+  } else {
+    el.callInvite.focus();
+    el.callInvite.select();
+    setStatus("error", "Selecione e copie o código acima");
   }
 }
 
@@ -300,7 +364,10 @@ async function detectPublicIp() {
     el.detectIpStatus.textContent = "IP detectado: " + ip + " (porta " + port + ")";
     el.detectIpStatus.style.color = "var(--success)";
   } catch (error) {
-    el.detectIpStatus.textContent = "Falha ao detectar IP público";
+    const detail = typeof error === "string" ? error.trim() : "";
+    el.detectIpStatus.textContent = detail
+      ? "Falha ao detectar IP público: " + detail
+      : "Falha ao detectar IP público";
     el.detectIpStatus.style.color = "var(--danger)";
   } finally {
     el.detectIp.disabled = false;
@@ -347,19 +414,16 @@ async function testUpnp() {
 /* ---------- Tema ---------- */
 
 function applyTheme(theme, persist = true) {
-  if (theme === "light") {
-    document.documentElement.setAttribute("data-theme", "light");
-    document.querySelector("meta[name=color-scheme]").setAttribute("content", "light");
-  } else {
-    document.documentElement.removeAttribute("data-theme");
-    document.querySelector("meta[name=color-scheme]").setAttribute("content", "dark");
-  }
+  const selected = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", selected);
+  document.querySelector("meta[name=color-scheme]").setAttribute("content", selected);
+
   if (persist && hasTauri) {
     // Salva o tema imediatamente para não perder ao fechar
     invoke("settings_save", {
       settings: {
         advertise_url: el.advertiseUrl.value.trim() || null,
-        theme,
+        theme: selected,
         auto_detect_ip: false,
         auto_upnp: el.upnpToggle.checked,
       },

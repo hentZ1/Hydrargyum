@@ -20,6 +20,7 @@ pub fn run() {
             crate::commands::create_call,
             crate::commands::join_call,
             crate::commands::copy_invite,
+            crate::commands::get_invite,
             crate::commands::leave_call,
             crate::commands::get_status,
             crate::commands::get_settings,

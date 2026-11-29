@@ -214,6 +214,21 @@ pub async fn join_call(
         .map_err(session_error)
 }
 
+/// Devolve o convite da chamada ativa para exibição em texto na interface.
+/// Diferente de `copy_invite`, não falha quando não há convite disponível.
+#[tauri::command]
+pub async fn get_invite(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let guard = state
+        .call
+        .lock()
+        .map_err(|_| "estado da chamada indisponível".to_owned())?;
+
+    Ok(guard
+        .as_ref()
+        .filter(|call| !call.is_finished())
+        .and_then(|call| call.invite_text.clone()))
+}
+
 /// Devolve o convite da chamada ativa.
 #[tauri::command]
 pub async fn copy_invite(state: State<'_, AppState>) -> Result<String, String> {
