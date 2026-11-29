@@ -73,8 +73,7 @@ pub enum SessionIntent {
 pub struct EmbeddedServerConfig {
     /// Endereço TCP local onde o servidor embutido escuta.
     pub bind: String,
-    /// URL anunciada no convite. Precisa ser `wss://` em release; em debug,
-    /// `ws://` é aceito apenas para loopback/LAN.
+    /// URL anunciada no convite. Sempre `wss://`.
     pub advertise_url: String,
 }
 
@@ -103,7 +102,7 @@ pub struct SessionConfig {
     /// Segredo da sala usado para cifrar os payloads de sinalização.
     /// Gerado automaticamente em `Create`; substituído pelo convite em `Join`.
     pub room_secret: RoomSecret,
-    /// Permite `ws://` apenas no modo LAN e nos testes de integração locais.
+    /// Permite `ws://` apenas nos testes de integração locais.
     #[doc(hidden)]
     pub allow_insecure_transport: bool,
     pub intent: SessionIntent,
@@ -161,8 +160,8 @@ impl SessionConfig {
 
     /// Configuração para criar uma sala com Rendezvous iniciado pelo host.
     ///
-    /// O servidor escuta em `bind` com TLS autoassinado; o convite carrega
-    /// `advertise_url` e a impressão digital do certificado, sem proxy/túnel.
+    /// O servidor escuta em `bind` com TLS; o convite carrega `advertise_url`
+    /// e a impressão digital do certificado, sem proxy/túnel. Sempre `wss://`.
     pub fn create_hosted(
         bind: String,
         advertise_url: String,
@@ -304,7 +303,7 @@ impl CallSession {
                     let mut server_config = RendezvousConfig::load(None)
                         .map_err(|error| SessionError::Rendezvous(format!("{error}")))?;
                     server_config.bind = embedded.bind.parse().map_err(|_| {
-                        SessionError::Rendezvous("HYDRARGYUM_HOST_BIND inválido".to_owned())
+                        SessionError::Rendezvous("endereço de bind do host inválido".to_owned())
                     })?;
                     let (server, addr) =
                         RendezvousServer::bind_tls_with_config(&embedded.bind, &tls, server_config)
@@ -315,13 +314,9 @@ impl CallSession {
                     config.allow_insecure_transport = false;
                     rendezvous_server = Some(server);
                 } else if config.rendezvous_url.is_empty() {
-                    // Modo LAN secundário: só o criador sobe um Rendezvous efêmero.
-                    let (server, addr) = RendezvousServer::bind("127.0.0.1:0")
-                        .await
-                        .map_err(|error| SessionError::Rendezvous(format!("{error}")))?;
-                    config.rendezvous_addr = Some(format!("ws://{addr}"));
-                    config.allow_insecure_transport = true;
-                    rendezvous_server = Some(server);
+                    return Err(SessionError::Rendezvous(
+                        "URL do Rendezvous pública (wss://) é obrigatória".to_owned(),
+                    ));
                 }
             }
             SessionIntent::Join { invite } => {
@@ -475,9 +470,8 @@ impl CallSession {
         self.peer_id
     }
 
-    /// Convite copiável desta chamada. No modo hospedado, usa a URL anunciada
-    /// pelo host; no modo público, a URL do Rendezvous externo. O modo LAN com
-    /// servidor efêmero não tem convite compartilhável.
+    /// Convite copiável desta chamada. Usa a URL anunciada pelo host quando
+    /// houver um servidor embutido; caso contrário, a URL do Rendezvous público.
     pub fn invite(&self) -> Result<Invite, SessionError> {
         let url = self
             .config

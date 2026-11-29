@@ -119,7 +119,7 @@ impl SignalingClient {
         fingerprint: Option<&[u8; TLS_FINGERPRINT_LEN]>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SignalingEvent>), SignalingError> {
         let url = url.trim();
-        validate_rendezvous_url(url, allow_insecure || cfg!(debug_assertions))?;
+        validate_rendezvous_url(url, allow_insecure)?;
 
         // Valida o room secret cedo, antes de estabelecer a conexão.
         let _cipher = AeadContext::new(room_secret)?;

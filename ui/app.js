@@ -19,11 +19,25 @@ const el = {
   callConnected: document.querySelector("#call-connected"),
   participants: document.querySelector("#participants"),
   hostNotice: document.querySelector("#host-notice"),
+  // Configurações
+  settingsBtn: document.querySelector("#settings-btn"),
+  settingsView: document.querySelector("#settings-view"),
+  advertiseUrl: document.querySelector("#advertise-url"),
+  detectIp: document.querySelector("#detect-ip"),
+  detectIpStatus: document.querySelector("#detect-ip-status"),
+  upnpToggle: document.querySelector("#upnp-toggle"),
+  upnpStatus: document.querySelector("#upnp-status"),
+  upnpTest: document.querySelector("#upnp-test"),
+  themeDark: document.querySelector("#theme-dark"),
+  themeLight: document.querySelector("#theme-light"),
+  settingsSave: document.querySelector("#settings-save"),
+  settingsClose: document.querySelector("#settings-close"),
 };
 
 let currentStatus = null;
 let calling = false;
 let hangingUp = false;
+let settingsOpen = false;
 
 function setStatus(kind, text) {
   el.status.className = "status " + kind;
@@ -121,7 +135,6 @@ function renderStatus(status) {
 }
 
 const SAFE_ERRORS = [
-  "Configure HYDRARGYUM_ADVERTISE_URL",
   "URL do Rendezvous inválida",
   "URL anunciada inválida",
   "URL do host inválida",
@@ -187,7 +200,6 @@ async function copyInvite() {
     const invite = await invoke("copy_invite");
     await navigator.clipboard.writeText(invite);
     setStatus("active", "Convite copiado");
-    // O texto do convite nunca é exibido na interface nem salvo em log.
     setTimeout(() => {
       if (currentStatus?.admitted) setStatus("active", "Na chamada");
     }, 2000);
@@ -211,6 +223,157 @@ async function hangup() {
   } finally {
     hangingUp = false;
     setView(Boolean(currentStatus));
+  }
+}
+
+/* ---------- Configurações ---------- */
+
+function openSettings() {
+  settingsOpen = true;
+  el.settingsView.classList.remove("hidden");
+  el.settingsBtn.setAttribute("aria-pressed", "true");
+  loadSettingsIntoUI();
+}
+
+function closeSettings() {
+  settingsOpen = false;
+  el.settingsView.classList.add("hidden");
+  el.settingsBtn.setAttribute("aria-pressed", "false");
+}
+
+async function loadSettingsIntoUI() {
+  if (!hasTauri) return;
+  try {
+    const settings = await invoke("settings_load");
+    el.advertiseUrl.value = settings.advertise_url || "";
+    el.upnpToggle.checked = settings.auto_upnp || false;
+    // Tema
+    const theme = settings.theme || "dark";
+    applyTheme(theme, false);
+    updateThemeButtons(theme);
+  } catch {}
+}
+
+async function saveSettings() {
+  if (!hasTauri) return;
+  const advertiseUrl = el.advertiseUrl.value.trim();
+  const theme = document.documentElement.getAttribute("data-theme") || "dark";
+  const settings = {
+    advertise_url: advertiseUrl || null,
+    theme,
+    auto_detect_ip: false,
+    auto_upnp: el.upnpToggle.checked,
+  };
+  try {
+    await invoke("settings_save", { settings });
+    closeSettings();
+    setStatus("active", "Configurações salvas");
+    setTimeout(() => {
+      if (currentStatus?.admitted) setStatus("active", "Na chamada");
+      else setStatus("disconnected", "Desconectado");
+    }, 1500);
+  } catch (error) {
+    setStatus("error", friendlyError(error, "Falha ao salvar configurações"));
+  }
+}
+
+async function detectPublicIp() {
+  if (!hasTauri) return;
+  el.detectIp.disabled = true;
+  el.detectIp.textContent = "Detectando…";
+  el.detectIpStatus.textContent = "";
+  try {
+    const ip = await invoke("settings_detect_ip");
+    let port = 9000;
+
+    // Com UPnP ativo, usa a porta externa realmente mapeada pelo roteador.
+    if (el.upnpToggle.checked) {
+      try {
+        const result = await invoke("upnp_add_mapping");
+        if (result.success && result.external_port) {
+          port = result.external_port;
+        }
+      } catch {}
+    }
+
+    el.advertiseUrl.value = "wss://" + ip + ":" + port;
+    el.detectIpStatus.textContent = "IP detectado: " + ip + " (porta " + port + ")";
+    el.detectIpStatus.style.color = "var(--success)";
+  } catch (error) {
+    el.detectIpStatus.textContent = "Falha ao detectar IP público";
+    el.detectIpStatus.style.color = "var(--danger)";
+  } finally {
+    el.detectIp.disabled = false;
+    el.detectIp.textContent = "Detectar IP público automaticamente";
+  }
+}
+
+/* ---------- UPnP ---------- */
+
+async function testUpnp() {
+  if (!hasTauri) return;
+  if (currentStatus) {
+    el.upnpStatus.textContent = "Encerre a chamada para testar o UPnP.";
+    el.upnpStatus.style.color = "var(--danger)";
+    return;
+  }
+
+  el.upnpTest.disabled = true;
+  el.upnpTest.textContent = "Testando…";
+  el.upnpStatus.textContent = "";
+  try {
+    const result = await invoke("upnp_add_mapping");
+    if (result.success) {
+      const port = result.external_port || 9000;
+      const host = result.external_ip || "SEU_IP_PUBLICO";
+      el.advertiseUrl.value = "wss://" + host + ":" + port;
+      el.upnpStatus.textContent = "UPnP OK: porta " + port + " mapeada em " + host;
+      el.upnpStatus.style.color = "var(--success)";
+      // O teste não deve deixar um mapeamento órfão no roteador.
+      try { await invoke("upnp_remove_mapping"); } catch {}
+    } else {
+      el.upnpStatus.textContent = "UPnP falhou: " + (result.error || "erro desconhecido");
+      el.upnpStatus.style.color = "var(--danger)";
+    }
+  } catch (error) {
+    el.upnpStatus.textContent = "Erro ao testar UPnP: " + error;
+    el.upnpStatus.style.color = "var(--danger)";
+  } finally {
+    el.upnpTest.disabled = false;
+    el.upnpTest.textContent = "Testar UPnP agora";
+  }
+}
+
+/* ---------- Tema ---------- */
+
+function applyTheme(theme, persist = true) {
+  if (theme === "light") {
+    document.documentElement.setAttribute("data-theme", "light");
+    document.querySelector("meta[name=color-scheme]").setAttribute("content", "light");
+  } else {
+    document.documentElement.removeAttribute("data-theme");
+    document.querySelector("meta[name=color-scheme]").setAttribute("content", "dark");
+  }
+  if (persist && hasTauri) {
+    // Salva o tema imediatamente para não perder ao fechar
+    invoke("settings_save", {
+      settings: {
+        advertise_url: el.advertiseUrl.value.trim() || null,
+        theme,
+        auto_detect_ip: false,
+        auto_upnp: el.upnpToggle.checked,
+      },
+    }).catch(() => {});
+  }
+}
+
+function updateThemeButtons(theme) {
+  if (theme === "light") {
+    el.themeLight.classList.add("active");
+    el.themeDark.classList.remove("active");
+  } else {
+    el.themeDark.classList.add("active");
+    el.themeLight.classList.remove("active");
   }
 }
 
@@ -241,6 +404,18 @@ async function init() {
 
   try { await setupEvents(); } catch {}
 
+  // Aplica tema salvo antes de mostrar a interface
+  try {
+    const settings = await invoke("settings_load");
+    const theme = settings.theme || "dark";
+    applyTheme(theme, false);
+    updateThemeButtons(theme);
+    el.upnpToggle.checked = settings.auto_upnp || false;
+    if (settings.advertise_url) {
+      el.advertiseUrl.value = settings.advertise_url;
+    }
+  } catch {}
+
   try {
     const status = await invoke("get_status");
     if (status) renderStatus(status);
@@ -248,9 +423,35 @@ async function init() {
   } catch { renderStatus(null); }
 }
 
+/* ---------- Event listeners ---------- */
+
 el.create.addEventListener("click", () => startCall("create"));
 el.join.addEventListener("click", () => startCall("join"));
 el.copyInvite.addEventListener("click", copyInvite);
 el.hangup.addEventListener("click", hangup);
+
+// Configurações
+el.settingsBtn.addEventListener("click", () => {
+  if (settingsOpen) closeSettings();
+  else openSettings();
+});
+
+el.settingsClose.addEventListener("click", closeSettings);
+el.settingsSave.addEventListener("click", saveSettings);
+el.detectIp.addEventListener("click", detectPublicIp);
+el.upnpTest.addEventListener("click", testUpnp);
+el.themeDark.addEventListener("click", () => {
+  applyTheme("dark");
+  updateThemeButtons("dark");
+});
+el.themeLight.addEventListener("click", () => {
+  applyTheme("light");
+  updateThemeButtons("light");
+});
+
+// Fecha configurações clicando fora (opcional: apenas ESC)
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && settingsOpen) closeSettings();
+});
 
 init();

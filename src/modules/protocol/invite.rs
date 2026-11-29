@@ -69,7 +69,7 @@ impl Invite {
         if room_secret.len() != ROOM_SECRET_LEN {
             return Err(InviteError::InvalidRoomSecret);
         }
-        validate_rendezvous_url(&rendezvous_url, cfg!(debug_assertions))?;
+        validate_rendezvous_url(&rendezvous_url, false)?;
         Ok(Self {
             rendezvous_url,
             room_secret,
@@ -97,8 +97,9 @@ impl Invite {
     }
 
     /// Faz o parse estrito de um convite recebido pela UI.
+    /// Sempre exige `wss://`: nunca `ws://`, nunca LAN.
     pub fn parse(text: &str) -> Result<Self, InviteError> {
-        Self::parse_with_policy(text, cfg!(debug_assertions))
+        Self::parse_with_policy(text, false)
     }
 
     fn parse_with_policy(text: &str, allow_insecure: bool) -> Result<Self, InviteError> {
@@ -165,8 +166,8 @@ pub fn derive_room_id(secret: &RoomSecret) -> String {
 
 /// Validação da URL que acompanha o convite.
 ///
-/// `allow_insecure` é `true` somente em builds de debug e habilita `ws://`
-/// para loopback/LAN. Nunca são aceitas credenciais, query ou fragmento.
+/// `allow_insecure` é sempre `false`: apenas `wss://` é aceito, inclusive para
+/// loopback/LAN. Nunca são aceitas credenciais, query ou fragmento.
 pub fn validate_rendezvous_url(url: &str, allow_insecure: bool) -> Result<(), InviteError> {
     if url.is_empty() || url.len() > MAX_URL_LEN || !url.is_ascii() {
         return Err(InviteError::InvalidRendezvousUrl);
@@ -376,11 +377,10 @@ mod tests {
     }
 
     #[test]
-    fn convite_ws_loopback_em_debug() {
-        if cfg!(debug_assertions) {
-            let invite = Invite::new("ws://127.0.0.1:9000".to_owned(), secret(1)).unwrap();
-            assert_eq!(Invite::parse(&invite.encode()).unwrap(), invite);
-        }
+    fn convite_ws_sempre_rejeitado() {
+        // ws:// nunca é aceito, independentemente do perfil de build.
+        let invite = Invite::new("ws://127.0.0.1:9000".to_owned(), secret(1));
+        assert!(invite.is_err());
     }
 
     #[test]
@@ -418,12 +418,10 @@ mod tests {
     }
 
     #[test]
-    fn ws_publico_so_em_debug() {
+    fn ws_publico_sempre_rejeitado() {
         let url = "ws://rendezvous.example.com";
         assert!(validate_rendezvous_url(url, false).is_err());
-        if cfg!(debug_assertions) {
-            assert!(validate_rendezvous_url(url, true).is_err());
-        }
+        assert!(validate_rendezvous_url(url, true).is_err());
     }
 
     #[test]

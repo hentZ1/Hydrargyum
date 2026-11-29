@@ -11,7 +11,10 @@
     <main class="window">
       <header class="titlebar">
         <div class="app-title">Hydrargyum</div>
-        <span class="status" id="status">Desconectado</span>
+        <div class="titlebar-right">
+          <span class="status" id="status">Desconectado</span>
+          <button id="settings-btn" class="flat icon" title="Configurações">⚙</button>
+        </div>
       </header>
 
       <div id="tauri-warning" class="banner hidden" role="alert">
@@ -53,6 +56,60 @@
           <div><span class="label">Conectados</span> <span id="call-connected">0</span></div>
         </div>
         <button id="copy-invite" class="flat hidden">Copiar convite</button>
+      </section>
+
+      <!-- Aba de configurações -->
+      <section class="box settings hidden" id="settings-view">
+        <h2>Configurações</h2>
+
+        <div class="settings-group">
+          <label class="settings-label">Servidor Rendezvous (anúncio no convite)</label>
+          <p class="settings-hint">
+            IP público ou domínio que os convidados usarão para se conectar.
+            Deve ser alcançável pela internet (porta 9000 aberta).
+          </p>
+          <input
+            id="advertise-url"
+            type="text"
+            placeholder="wss://SEU_IP_PUBLICO:9000"
+            autocomplete="off"
+          />
+          <div class="settings-row">
+            <button id="detect-ip" class="flat">Detectar IP público automaticamente</button>
+            <span id="detect-ip-status" class="settings-hint"></span>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <label class="settings-label">Tema da interface</label>
+          <div class="settings-row theme-toggle">
+            <button id="theme-dark" class="theme-btn active" data-theme="dark">Escuro</button>
+            <button id="theme-light" class="theme-btn" data-theme="light">Claro</button>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <label class="settings-label">Port forwarding automático (UPnP)</label>
+          <p class="settings-hint">
+            Tenta abrir automaticamente a porta 9000 no roteador para que
+            convidados possam se conectar ao seu Rendezvous. Funciona apenas se
+            o roteador suportar UPnP e estiver habilitado.
+          </p>
+          <div class="settings-row">
+            <label class="toggle-label">
+              <input type="checkbox" id="upnp-toggle" />
+              <span class="toggle-slider"></span>
+              Ativar port forwarding automático
+            </label>
+          </div>
+          <div id="upnp-status" class="settings-hint" style="margin-top:8px;"></div>
+          <button id="upnp-test" class="flat" style="margin-top:8px;">Testar UPnP agora</button>
+        </div>
+
+        <div class="settings-actions">
+          <button id="settings-save" class="raised">Salvar</button>
+          <button id="settings-close" class="flat">Fechar</button>
+        </div>
       </section>
 
       <footer class="footer">

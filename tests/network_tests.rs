@@ -427,11 +427,11 @@ async fn host_gracioso_transfere_para_o_mais_antigo() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn convite_em_sala_vazia_nao_vira_host() {
     let server = start_rendezvous().await;
-    let invite = Invite::new(
-        server.clone(),
-        RoomSecret::new(&[43u8; 32]).expect("segredo de teste"),
-    )
-    .expect("convite de loopback em debug");
+    let invite = Invite {
+        rendezvous_url: server.clone(),
+        room_secret: RoomSecret::new(&[43u8; 32]).expect("segredo de teste"),
+        tls_fingerprint: None,
+    };
 
     let mut config = test_config(&server, "", "convidado");
     config.intent = SessionIntent::Join { invite };
@@ -451,11 +451,11 @@ async fn convite_conecta_dois_clientes_no_rendezvous() {
     wait_members(&mut host, 1).await;
 
     // O mesmo segredo usado por `test_config`; na aplicação ele vem do convite.
-    let invite = Invite::new(
-        server.clone(),
-        RoomSecret::new(&[42u8; 32]).expect("segredo de teste"),
-    )
-    .expect("convite de loopback em debug");
+    let invite = Invite {
+        rendezvous_url: server.clone(),
+        room_secret: RoomSecret::new(&[42u8; 32]).expect("segredo de teste"),
+        tls_fingerprint: None,
+    };
     let mut guest_config = test_config(&server, "", "convidado");
     guest_config.intent = SessionIntent::Join { invite };
 
