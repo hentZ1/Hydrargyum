@@ -48,6 +48,9 @@ pub struct ActiveCall {
     pub status: watch::Receiver<SessionStatus>,
     pub finished: Arc<AtomicBool>,
     pub invite_text: Option<String>,
+    /// Se `create_call` conseguiu criar um mapeamento UPnP para esta chamada.
+    /// Só é true quando o roteador respondeu e o port forwarding foi efetivado.
+    pub upnp_mapped: bool,
 }
 
 impl ActiveCall {
@@ -148,6 +151,7 @@ pub async fn start_session(
             status: status_rx,
             finished,
             invite_text,
+            upnp_mapped: false,
         });
     }
 
@@ -176,7 +180,9 @@ pub async fn create_call(
 
     // UPnP acontece FORA do `join_lock` (que só é tomado em `start_session`):
     // uma chamada SOAP lenta não pode bloquear entrada/saída de chamadas.
+    let mut upnp_mapped = false;
     if settings.auto_upnp_or_default() {
+        let _upnp_guard = state.upnp_lock.lock().await;
         let result = upnp::upnp_add_mapping().await;
         if result.success {
             // O roteador pode escolher uma porta externa diferente de 9000.
@@ -184,8 +190,9 @@ pub async fn create_call(
             if let (Some(ip), Some(port)) = (result.external_ip, result.external_port) {
                 settings.advertise_url = Some(format!("wss://{ip}:{port}"));
             }
+            upnp_mapped = true;
         } else if let Some(error) = result.error {
-            log::warn!("UPnP não mapeou a porta: {error}");
+            log::debug!("UPnP não mapeou a porta: {error}");
         }
     }
 
@@ -195,9 +202,29 @@ pub async fn create_call(
             advertise_url,
         } => SessionConfig::create_hosted(bind, advertise_url, name, request.audio),
     };
-    start_session(app, state, config)
-        .await
-        .map_err(session_error)
+    let state_for_session = state.clone();
+    let initial_status = match start_session(app, state_for_session, config).await {
+        Ok(status) => status,
+        Err(error) => {
+            // Se a sessão falhar após o UPnP ter mapeado a porta, remove o
+            // mapeamento para não deixar portas abertas no roteador órfãs.
+            if upnp_mapped {
+                let _ = upnp::upnp_remove_mapping().await;
+            }
+            return Err(session_error(error));
+        }
+    };
+
+    // Marca se o mapeamento UPnP foi criado, para que `leave_call` só tente
+    // removê-lo quando houver realmente algo para remover.
+    if upnp_mapped
+        && let Ok(mut guard) = state.call.lock()
+        && let Some(active) = guard.as_mut()
+    {
+        active.upnp_mapped = true;
+    }
+
+    Ok(initial_status)
 }
 
 /// Retorna as configurações atuais.
@@ -273,6 +300,7 @@ pub async fn leave_call(state: State<'_, AppState>) -> Result<(), String> {
         guard.take()
     };
 
+    let mut drain_failed = false;
     if let Some(mut active) = active {
         active.shutdown.request();
         // Não move o handle para o timeout: se ele expirar, ainda é preciso
@@ -288,7 +316,17 @@ pub async fn leave_call(state: State<'_, AppState>) -> Result<(), String> {
                 .is_err()
             {
                 log::warn!("a task da sessão não respondeu ao abort");
+                drain_failed = true;
             }
+        }
+
+        if drain_failed {
+            // A task pode ainda estar usando portas/áudio: não libera o lock
+            // nem remove o mapeamento UPnP de uma chamada que continua viva.
+            if let Ok(mut guard) = state.call.lock() {
+                *guard = Some(active);
+            }
+            return Err("a sessão não encerrou; tente novamente".to_owned());
         }
         active.finished.store(true, Ordering::SeqCst);
     }
@@ -298,10 +336,20 @@ pub async fn leave_call(state: State<'_, AppState>) -> Result<(), String> {
 
     let settings = AppSettings::load();
     if settings.auto_upnp_or_default() {
-        let result = upnp::upnp_remove_mapping().await;
-        if !result.success {
-            if let Some(error) = result.error {
-                log::warn!("falha ao remover mapeamento UPnP: {error}");
+        // Só tenta remover se `create_call` efetivamente criou um mapeamento.
+        // Se não houve roteador ou o mapeamento falhou, não há nada para remover.
+        let has_mapping = {
+            let guard = state
+                .call
+                .lock()
+                .map_err(|_| "estado da chamada indisponível".to_owned())?;
+            guard.as_ref().map(|c| c.upnp_mapped).unwrap_or(false)
+        };
+        if has_mapping {
+            let _upnp_guard = state.upnp_lock.lock().await;
+            let result = upnp::upnp_remove_mapping().await;
+            if !result.success && let Some(error) = result.error {
+                log::debug!("falha ao remover mapeamento UPnP: {error}");
             }
         }
     }
@@ -348,12 +396,18 @@ pub async fn settings_detect_ip() -> Result<String, String> {
 
 /// Tenta adicionar mapeamento UPnP.
 #[tauri::command]
-pub async fn upnp_add_mapping() -> crate::upnp::UpnpResult {
-    upnp::upnp_add_mapping().await
+pub async fn upnp_add_mapping(
+    state: State<'_, AppState>,
+) -> Result<crate::upnp::UpnpResult, String> {
+    let _guard = state.upnp_lock.lock().await;
+    Ok(upnp::upnp_add_mapping().await)
 }
 
 /// Remove mapeamento UPnP.
 #[tauri::command]
-pub async fn upnp_remove_mapping() -> crate::upnp::UpnpResult {
-    upnp::upnp_remove_mapping().await
+pub async fn upnp_remove_mapping(
+    state: State<'_, AppState>,
+) -> Result<crate::upnp::UpnpResult, String> {
+    let _guard = state.upnp_lock.lock().await;
+    Ok(upnp::upnp_remove_mapping().await)
 }

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
@@ -23,7 +23,9 @@ use super::SignalingError;
 use super::tls::pinned_client_config;
 
 /// Timeout para DNS + TCP + TLS + upgrade WebSocket.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+///
+/// 15s permite conexões através de proxies corporativos e NATs lentos.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Limite para cada escrita no socket, evitando que Pongs fiquem presos atrás
 /// de um relay lento.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -90,13 +92,58 @@ struct ConnectParams {
 /// room secret compartilhado apenas entre os clientes.
 pub struct SignalingClient {
     tx: mpsc::UnboundedSender<ClientMessage>,
-    pong_tx: mpsc::UnboundedSender<Vec<u8>>,
     event_tx: mpsc::UnboundedSender<SignalingEvent>,
     peer_id: PeerId,
     secret: RoomSecret,
     params: Arc<ConnectParams>,
     registration_tx: watch::Sender<Option<RegistrationResult>>,
     registration: watch::Receiver<Option<RegistrationResult>>,
+    /// Identificador da conexão atual. Tasks de conexões antigas verificam
+    /// este valor antes de publicar eventos, para que um `Closed` tardio não
+    /// derrube a reconexão.
+    generation: Arc<AtomicU64>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// Escopo de uma única conexão WebSocket. Isola as tasks da conexão corrente
+/// das tasks que ainda estão sendo encerradas durante uma reconexão.
+#[derive(Clone)]
+struct ConnectionScope {
+    generation: Arc<AtomicU64>,
+    id: u64,
+    event_tx: mpsc::UnboundedSender<SignalingEvent>,
+    registration_tx: watch::Sender<Option<RegistrationResult>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl ConnectionScope {
+    fn is_current(&self) -> bool {
+        self.generation.load(Ordering::Acquire) == self.id
+    }
+
+    /// Publica um evento apenas se a conexão ainda for a atual. `false`
+    /// também indica que o consumidor dos eventos saiu.
+    fn emit(&self, event: SignalingEvent) -> bool {
+        self.is_current() && self.event_tx.send(event).is_ok()
+    }
+
+    fn record_registration(&self, result: RegistrationResult) {
+        if self.is_current() && self.registration_tx.borrow().is_none() {
+            let _ = self.registration_tx.send(Some(result));
+        }
+    }
+
+    fn notify_closed(&self, reason: String) {
+        if !self.is_current() {
+            return;
+        }
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.emit(SignalingEvent::Closed {
+                reason: reason.clone(),
+            });
+            self.record_registration(RegistrationResult::Closed(reason));
+        }
+    }
 }
 
 fn websocket_config() -> WebSocketConfig {
@@ -143,82 +190,45 @@ async fn establish(
     Ok(socket)
 }
 
-fn notify_closed(
-    flag: &AtomicBool,
-    event_tx: &mpsc::UnboundedSender<SignalingEvent>,
-    registration_tx: &watch::Sender<Option<RegistrationResult>>,
-    reason: String,
-) {
-    if !flag.swap(true, Ordering::AcqRel) {
-        let _ = event_tx.send(SignalingEvent::Closed {
-            reason: reason.clone(),
-        });
-        if registration_tx.borrow().is_none() {
-            let _ = registration_tx.send(Some(RegistrationResult::Closed(reason)));
-        }
-    }
-}
-
 fn spawn_writer<S>(
+    scope: ConnectionScope,
     mut sink: SplitSink<WebSocketStream<S>, Message>,
     mut command_rx: mpsc::UnboundedReceiver<ClientMessage>,
-    mut pong_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    event_tx: mpsc::UnboundedSender<SignalingEvent>,
-    registration_tx: watch::Sender<Option<RegistrationResult>>,
-    closed: Arc<AtomicBool>,
-) where
+) -> tokio::task::JoinHandle<()>
+where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
         loop {
-            tokio::select! {
-                biased;
-                pong = pong_rx.recv() => {
-                    let Some(pong) = pong else { break };
-                    if tokio::time::timeout(
-                        WRITE_TIMEOUT,
-                        sink.send(Message::Pong(pong.into())),
-                    ).await.is_err() {
-                        break;
-                    }
+            let Some(command) = command_rx.recv().await else {
+                break;
+            };
+            let serialized = match serde_json::to_string(&command) {
+                Ok(value) => value,
+                Err(error) => {
+                    log::warn!("sinalização: falha ao serializar comando: {error}");
+                    continue;
                 }
-                command = command_rx.recv() => {
-                    let Some(command) = command else { break };
-                    let serialized = match serde_json::to_string(&command) {
-                        Ok(value) => value,
-                        Err(error) => {
-                            log::warn!("sinalização: falha ao serializar comando: {error}");
-                            continue;
-                        }
-                    };
-                    if tokio::time::timeout(
-                        WRITE_TIMEOUT,
-                        sink.send(Message::Text(serialized.into())),
-                    ).await.is_err() {
-                        break;
-                    }
-                }
+            };
+            if tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(serialized.into())))
+                .await
+                .is_err()
+            {
+                break;
             }
         }
 
         let _ = tokio::time::timeout(WRITE_TIMEOUT, sink.close()).await;
-        notify_closed(
-            &closed,
-            &event_tx,
-            &registration_tx,
-            "canal de escrita encerrado".to_owned(),
-        );
-    });
+        scope.notify_closed("canal de escrita encerrado".to_owned());
+    })
 }
 
 fn spawn_reader<S>(
+    scope: ConnectionScope,
     mut stream: SplitStream<WebSocketStream<S>>,
-    event_tx: mpsc::UnboundedSender<SignalingEvent>,
-    pong_tx: mpsc::UnboundedSender<Vec<u8>>,
-    registration_tx: watch::Sender<Option<RegistrationResult>>,
     secret: RoomSecret,
-    closed: Arc<AtomicBool>,
-) where
+) -> tokio::task::JoinHandle<()>
+where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
@@ -227,11 +237,9 @@ fn spawn_reader<S>(
                 Some(Ok(Message::Text(text))) => {
                     match serde_json::from_str::<ServerMessage>(&text) {
                         Ok(ServerMessage::Registered { peers }) => {
-                            if registration_tx.borrow().is_none() {
-                                let _ = registration_tx
-                                    .send(Some(RegistrationResult::Registered(peers.clone())));
-                            }
-                            if event_tx.send(SignalingEvent::Registered { peers }).is_err() {
+                            scope
+                                .record_registration(RegistrationResult::Registered(peers.clone()));
+                            if !scope.emit(SignalingEvent::Registered { peers }) {
                                 break;
                             }
                         }
@@ -239,18 +247,15 @@ fn spawn_reader<S>(
                             peer_id,
                             display_name,
                         }) => {
-                            if event_tx
-                                .send(SignalingEvent::PeerJoined {
-                                    peer_id,
-                                    display_name,
-                                })
-                                .is_err()
-                            {
+                            if !scope.emit(SignalingEvent::PeerJoined {
+                                peer_id,
+                                display_name,
+                            }) {
                                 break;
                             }
                         }
                         Ok(ServerMessage::PeerLeft { peer_id }) => {
-                            if event_tx.send(SignalingEvent::PeerLeft { peer_id }).is_err() {
+                            if !scope.emit(SignalingEvent::PeerLeft { peer_id }) {
                                 break;
                             }
                         }
@@ -258,13 +263,10 @@ fn spawn_reader<S>(
                             match decrypt(&secret, &payload.nonce, &payload.sealed) {
                                 Ok(json) => match serde_json::from_slice::<SignalPayload>(&json) {
                                     Ok(signal) => {
-                                        if event_tx
-                                            .send(SignalingEvent::Relay {
-                                                from,
-                                                payload: signal,
-                                            })
-                                            .is_err()
-                                        {
+                                        if !scope.emit(SignalingEvent::Relay {
+                                            from,
+                                            payload: signal,
+                                        }) {
                                             break;
                                         }
                                     }
@@ -282,24 +284,16 @@ fn spawn_reader<S>(
                             }
                         }
                         Ok(ServerMessage::IceConfig { ice_servers }) => {
-                            if event_tx
-                                .send(SignalingEvent::IceConfig { ice_servers })
-                                .is_err()
-                            {
+                            if !scope.emit(SignalingEvent::IceConfig { ice_servers }) {
                                 break;
                             }
                         }
                         Ok(ServerMessage::Error { code, message }) => {
-                            if registration_tx.borrow().is_none() {
-                                let _ = registration_tx.send(Some(RegistrationResult::Error(
-                                    code.clone(),
-                                    message.clone(),
-                                )));
-                            }
-                            if event_tx
-                                .send(SignalingEvent::Error { code, message })
-                                .is_err()
-                            {
+                            scope.record_registration(RegistrationResult::Error(
+                                code.clone(),
+                                message.clone(),
+                            ));
+                            if !scope.emit(SignalingEvent::Error { code, message }) {
                                 break;
                             }
                         }
@@ -308,36 +302,28 @@ fn spawn_reader<S>(
                         }
                     }
                 }
-                Some(Ok(Message::Ping(data))) => {
-                    // O tungstenite responde automaticamente ao Ping quando o
-                    // reader continua sendo pollado; o envio manual entra na
-                    // mesma fila do writer, com prioridade sobre os relays.
-                    let _ = pong_tx.send(data.to_vec());
-                }
                 Some(Ok(Message::Close(frame))) => {
                     let reason = frame
                         .map(|frame| frame.reason.to_string())
                         .unwrap_or_else(|| "conexão fechada pelo servidor".to_owned());
-                    notify_closed(&closed, &event_tx, &registration_tx, reason);
+                    scope.notify_closed(reason);
                     break;
                 }
-                Some(Ok(_)) => {}
+                // O tungstenite responde aos Pings automaticamente ao ler o
+                // quadro; enfileirar um Pong manual duplicaria a resposta e
+                // poderia priorizar Pings sobre SDP/ICE na fila de escrita.
+                Some(Ok(Message::Ping(_))) | Some(Ok(_)) => {}
                 Some(Err(error)) => {
-                    notify_closed(&closed, &event_tx, &registration_tx, error.to_string());
+                    scope.notify_closed(error.to_string());
                     break;
                 }
                 None => {
-                    notify_closed(
-                        &closed,
-                        &event_tx,
-                        &registration_tx,
-                        "conexão encerrada".to_owned(),
-                    );
+                    scope.notify_closed("conexão encerrada".to_owned());
                     break;
                 }
             }
         }
-    });
+    })
 }
 
 impl SignalingClient {
@@ -411,38 +397,31 @@ impl SignalingClient {
             .map_err(|_| SignalingError::Timeout)??;
 
         let (command_tx, command_rx) = mpsc::unbounded_channel::<ClientMessage>();
-        let (pong_tx, pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (event_tx, event_rx) = mpsc::unbounded_channel::<SignalingEvent>();
         let (registration_tx, registration) = watch::channel(None);
 
         let (sink, stream) = socket.split();
-        let closed = Arc::new(AtomicBool::new(false));
-        spawn_writer(
-            sink,
-            command_rx,
-            pong_rx,
-            event_tx.clone(),
-            registration_tx.clone(),
-            Arc::clone(&closed),
-        );
-        spawn_reader(
-            stream,
-            event_tx.clone(),
-            pong_tx.clone(),
-            registration_tx.clone(),
-            room_secret.clone(),
-            closed,
-        );
+        let generation = Arc::new(AtomicU64::new(0));
+        let scope = ConnectionScope {
+            generation: Arc::clone(&generation),
+            id: 0,
+            event_tx: event_tx.clone(),
+            registration_tx: registration_tx.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let writer = spawn_writer(scope.clone(), sink, command_rx);
+        let reader = spawn_reader(scope, stream, room_secret.clone());
 
         let client = Self {
             tx: command_tx,
-            pong_tx,
             event_tx,
             peer_id,
             secret: room_secret.clone(),
             params,
             registration_tx,
             registration,
+            generation,
+            tasks: vec![writer, reader],
         };
         client.send_register()?;
 
@@ -462,33 +441,31 @@ impl SignalingClient {
     /// Reconecta ao Rendezvous após uma queda, preservando o mesmo canal de
     /// eventos e aguardando o novo registro.
     pub async fn reconnect(&mut self, timeout: Duration) -> Result<Vec<PeerId>, SignalingError> {
+        // Invalida e cancela as tasks da conexão antes de tocar nos canais:
+        // um `Closed` delas não pode chegar depois que a nova conexão começou.
+        let id = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
         self.registration_tx.send_replace(None);
+
         let socket = tokio::time::timeout(timeout, establish(&self.params))
             .await
             .map_err(|_| SignalingError::Timeout)??;
 
         let (command_tx, command_rx) = mpsc::unbounded_channel::<ClientMessage>();
-        let (pong_tx, pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (sink, stream) = socket.split();
-        let closed = Arc::new(AtomicBool::new(false));
-        spawn_writer(
-            sink,
-            command_rx,
-            pong_rx,
-            self.event_tx.clone(),
-            self.registration_tx.clone(),
-            Arc::clone(&closed),
-        );
-        spawn_reader(
-            stream,
-            self.event_tx.clone(),
-            pong_tx.clone(),
-            self.registration_tx.clone(),
-            self.secret.clone(),
-            closed,
-        );
+        let scope = ConnectionScope {
+            generation: Arc::clone(&self.generation),
+            id,
+            event_tx: self.event_tx.clone(),
+            registration_tx: self.registration_tx.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let writer = spawn_writer(scope.clone(), sink, command_rx);
+        let reader = spawn_reader(scope, stream, self.secret.clone());
+        self.tasks = vec![writer, reader];
         self.tx = command_tx;
-        self.pong_tx = pong_tx;
         self.send_register()?;
         self.wait_registered(timeout).await
     }

@@ -32,6 +32,29 @@ fn take_active_call(state: &AppState) -> Option<tauri::async_runtime::JoinHandle
     Some(active.task)
 }
 
+async fn shutdown_call(mut task: tauri::async_runtime::JoinHandle<()>) {
+    if tokio::time::timeout(EXIT_SHUTDOWN_TIMEOUT, &mut task)
+        .await
+        .is_err()
+    {
+        log::warn!("a sessão não encerrou em {EXIT_SHUTDOWN_TIMEOUT:?}; abortando");
+        task.abort();
+        let _ = tokio::time::timeout(EXIT_ABORT_TIMEOUT, &mut task).await;
+    }
+}
+
+async fn remove_upnp_mapping(app_handle: &tauri::AppHandle) {
+    if !crate::settings::AppSettings::load().auto_upnp_or_default() {
+        return;
+    }
+    let state = app_handle.state::<AppState>();
+    let _guard = state.upnp_lock.lock().await;
+    let result = crate::upnp::upnp_remove_mapping().await;
+    if !result.success && let Some(error) = result.error {
+        log::warn!("falha ao remover mapeamento UPnP ao sair: {error}");
+    }
+}
+
 pub fn run() {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
@@ -58,29 +81,30 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
             let state = app_handle.state::<AppState>();
-            let Some(mut task) = take_active_call(&state) else {
+            let Some(task) = take_active_call(&state) else {
                 // Sem chamada ativa, o evento de saída segue normalmente.
                 return;
             };
 
-            // Segura o encerramento até a sessão liberar portas/áudio.
-            api.prevent_exit();
-
-            tauri::async_runtime::block_on(async {
-                if tokio::time::timeout(EXIT_SHUTDOWN_TIMEOUT, &mut task)
-                    .await
-                    .is_err()
-                {
-                    log::warn!("a sessão não encerrou em {EXIT_SHUTDOWN_TIMEOUT:?}; abortando");
-                    task.abort();
-                    let _ = tokio::time::timeout(EXIT_ABORT_TIMEOUT, &mut task).await;
-                }
-            });
-
-            // Reinício é tratado pelo próprio Tauri; não reenvia o código especial.
-            if code != Some(tauri::RESTART_EXIT_CODE) {
-                app_handle.exit(code.unwrap_or(0));
+            if code == Some(tauri::RESTART_EXIT_CODE) {
+                // `prevent_exit` é ignorado no restart: a única forma de
+                // concluir a limpeza antes do reinício é esperar aqui.
+                tauri::async_runtime::block_on(async {
+                    shutdown_call(task).await;
+                    remove_upnp_mapping(app_handle).await;
+                });
+                return;
             }
+
+            // Saída normal: a espera corre em task assíncrona para não
+            // congelar a interface enquanto a sessão libera recursos.
+            api.prevent_exit();
+            let handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                shutdown_call(task).await;
+                remove_upnp_mapping(&handle).await;
+                handle.exit(code.unwrap_or(0));
+            });
         }
     });
 }

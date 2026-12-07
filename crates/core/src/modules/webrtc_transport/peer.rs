@@ -168,7 +168,7 @@ impl PeerLink {
             && self
                 .created_at
                 .lock()
-                .map_or(false, |created| created.elapsed() > timeout)
+                .is_ok_and(|created| created.elapsed() > timeout)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -352,10 +352,12 @@ impl PeerLink {
     }
 
     /// Limpa todo o estado ligado à descrição remota atual.
+    ///
+    /// Os candidatos ICE pendentes são preservados: eles são aplicados por
+    /// `drain_pending_candidates` depois que a descrição remota é definida.
     async fn reset_remote_negotiation(&self) {
         self.remote_description_set.store(false, Ordering::Release);
         *self.remote_ufrag.lock().await = None;
-        self.pending_candidates.lock().await.clear();
     }
 
     /// Envia um pacote Opus já codificado para este peer.

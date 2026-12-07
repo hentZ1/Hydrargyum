@@ -118,7 +118,7 @@ impl Default for SessionConfig {
             display_name: "Hydrargyum".to_owned(),
             enable_audio: true,
             transport: TransportConfig::default(),
-            signaling_timeout: Duration::from_secs(5),
+            signaling_timeout: Duration::from_secs(10),
             join_timeout: Duration::from_secs(20),
             room_secret: RoomSecret::generate(32).expect("geração de room secret"),
             allow_insecure_transport: false,
@@ -704,9 +704,30 @@ impl CallSession {
                 .reconnect(self.config.signaling_timeout)
                 .await
             {
-                Ok(_peers) => {
+                Ok(peers) => {
                     log::info!("sinalização reconectada na tentativa {attempt}");
-                    if !self.membership.admitted() {
+
+                    // A lista do Rendezvous é a visão da sala durante a nossa
+                    // queda. Remove links de peers que saíram enquanto o
+                    // WebSocket estava fora, sem mexer no roster (que só o host
+                    // pode alterar).
+                    let in_room: HashSet<PeerId> = peers.into_iter().collect();
+                    for peer_id in self.mesh.peer_ids().await {
+                        if peer_id != self.peer_id && !in_room.contains(&peer_id) {
+                            self.liveness.forget(peer_id);
+                            self.mesh.remove_peer(peer_id).await;
+                        }
+                    }
+
+                    if self.membership.admitted() && self.membership.is_host() {
+                        // Os peers podem ter perdido o roster enquanto o host
+                        // estava fora: republica o estado autoritativo.
+                        if let Some(roster) = self.membership.snapshot() {
+                            self.signaling.broadcast(&SignalPayload::RosterUpdate {
+                                roster: roster.clone(),
+                            })?;
+                        }
+                    } else {
                         // O host precisa continuar recebendo nossos pedidos de
                         // admissão após o registro no novo socket.
                         self.signaling.broadcast(&SignalPayload::JoinRequest {
@@ -1268,7 +1289,7 @@ impl CallSession {
             .peers_with_connection_timeout(ICE_CONNECTION_TIMEOUT)
             .await;
         for peer_id in timed_out {
-            let can_restart = self.ice_restarts.get(&peer_id).map_or(true, |last| {
+            let can_restart = self.ice_restarts.get(&peer_id).is_none_or(|last| {
                 now.duration_since(*last) >= ICE_CONNECTION_TIMEOUT
             });
 

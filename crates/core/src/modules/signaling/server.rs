@@ -477,7 +477,8 @@ where
             }
         };
 
-    for handle in previous_peers {
+    let mut slow_peers = Vec::new();
+    for (existing_id, handle) in previous_peers {
         if handle
             .tx
             .try_send(ServerMessage::PeerJoined {
@@ -486,9 +487,12 @@ where
             })
             .is_err()
         {
-            log::debug!("rendezvous: fila de saída cheia ao anunciar {peer_id}");
+            log::warn!("rendezvous: fila de saída cheia ao anunciar {peer_id} para {existing_id}");
+            slow_peers.push(existing_id);
         }
     }
+    // Um peer lento é desconectado em vez de ficar com o roster divergente.
+    disconnect_peers(&state, &room, &slow_peers).await;
 
     let mut ping = tokio::time::interval(state.config.ping_interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -538,7 +542,9 @@ where
                             }
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {
+                    // Apenas a resposta ao nosso Ping conta como sinal de vida;
+                    // Pongs arbitrários não podem renovar o heartbeat.
+                    Some(Ok(Message::Pong(data))) if data.as_ref() == PING_PAYLOAD => {
                         last_pong = Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | None => break Ok(()),
@@ -576,7 +582,7 @@ async fn prepare_room(
     peer_id: PeerId,
     client_key: ClientKey,
     out_tx: mpsc::Sender<ServerMessage>,
-) -> Result<(Vec<PeerId>, Vec<PeerHandle>, u64), ErrorCode> {
+) -> Result<(Vec<PeerId>, Vec<(PeerId, PeerHandle)>, u64), ErrorCode> {
     let mut inner = state.inner.lock().await;
     purge_expired(&mut inner, &state.config);
 
@@ -616,7 +622,11 @@ async fn prepare_room(
     room_state.empty_since = None;
 
     let existing: Vec<PeerId> = room_state.peers.keys().copied().collect();
-    let previous: Vec<PeerHandle> = room_state.peers.values().cloned().collect();
+    let previous: Vec<(PeerId, PeerHandle)> = room_state
+        .peers
+        .iter()
+        .map(|(peer_id, handle)| (*peer_id, handle.clone()))
+        .collect();
     if out_tx
         .try_send(ServerMessage::Registered {
             peers: existing.clone(),
@@ -691,6 +701,48 @@ fn generate_ice_config(config: &RendezvousConfig) -> Vec<IceServer> {
     servers
 }
 
+/// Desconecta peers cuja fila de saída encheu. Descartar `PeerJoined`,
+/// `PeerLeft` ou `Relay` silenciosamente deixaria rosters e negociações
+/// divergentes; derrubar a conexão força uma reconexão limpa.
+async fn disconnect_peers(state: &ServerState, room: &str, peers: &[PeerId]) {
+    if peers.is_empty() {
+        return;
+    }
+    let mut inner = state.inner.lock().await;
+    let Some(room_state) = inner.rooms.get_mut(room) else {
+        return;
+    };
+
+    let mut pending = peers.to_vec();
+    while !pending.is_empty() {
+        let mut removed = Vec::new();
+        for peer_id in pending {
+            if room_state.peers.remove(&peer_id).is_some() {
+                log::warn!("rendezvous: peer {peer_id} desconectado por fila de saída cheia");
+                removed.push(peer_id);
+            }
+        }
+
+        let mut next = Vec::new();
+        for peer_id in removed {
+            for (other_id, handle) in &room_state.peers {
+                if handle
+                    .tx
+                    .try_send(ServerMessage::PeerLeft { peer_id })
+                    .is_err()
+                {
+                    next.push(*other_id);
+                }
+            }
+        }
+        pending = next;
+    }
+
+    if room_state.peers.is_empty() {
+        room_state.empty_since = Some(Instant::now());
+    }
+}
+
 async fn relay(
     state: &ServerState,
     room: &str,
@@ -707,22 +759,32 @@ async fn relay(
         from,
         payload: payload.clone(),
     };
-    match to {
+    let slow = match to {
         Some(target) => {
-            if let Some(handle) = room_state.peers.get(&target)
-                && handle.tx.try_send(message).is_err()
+            if room_state
+                .peers
+                .get(&target)
+                .is_some_and(|handle| handle.tx.try_send(message).is_err())
             {
-                log::debug!("rendezvous: fila de saída cheia ao relay para {target}");
+                log::warn!("rendezvous: fila de saída cheia ao relay para {target}");
+                vec![target]
+            } else {
+                Vec::new()
             }
         }
         None => {
+            let mut slow = Vec::new();
             for (peer_id, handle) in &room_state.peers {
                 if *peer_id != from && handle.tx.try_send(message.clone()).is_err() {
-                    log::debug!("rendezvous: fila de saída cheia ao relay para {peer_id}");
+                    log::warn!("rendezvous: fila de saída cheia ao relay para {peer_id}");
+                    slow.push(*peer_id);
                 }
             }
+            slow
         }
-    }
+    };
+    drop(inner);
+    disconnect_peers(state, room, &slow).await;
 }
 
 /// Remove o peer e marca a sala como vazia. A remoção efetiva acontece no
@@ -738,16 +800,25 @@ async fn mark_empty(state: &ServerState, room: &str, peer_id: PeerId, connection
         .peers
         .get(&peer_id)
         .is_some_and(|handle| handle.connection_id == connection_id);
+    let mut slow = Vec::new();
     if removed {
         room_state.peers.remove(&peer_id);
-        for handle in room_state.peers.values() {
-            let _ = handle.tx.try_send(ServerMessage::PeerLeft { peer_id });
+        for (other_id, handle) in &room_state.peers {
+            if handle
+                .tx
+                .try_send(ServerMessage::PeerLeft { peer_id })
+                .is_err()
+            {
+                slow.push(*other_id);
+            }
         }
 
         if room_state.peers.is_empty() {
             room_state.empty_since = Some(Instant::now());
         }
     }
+    drop(inner);
+    disconnect_peers(state, room, &slow).await;
 }
 
 #[cfg(test)]

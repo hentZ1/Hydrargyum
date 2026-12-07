@@ -202,10 +202,10 @@ impl RendezvousConfig {
     }
 
     fn apply_env(&mut self) -> Result<()> {
-        if let Some(value) = env::var("HYDRARGYUM_BIND").ok() {
+        if let Ok(value) = env::var("HYDRARGYUM_BIND") {
             self.bind = SocketAddr::from_str(&value)?;
         }
-        if let Some(value) = env::var("HYDRARGYUM_TRUSTED_PROXIES").ok() {
+        if let Ok(value) = env::var("HYDRARGYUM_TRUSTED_PROXIES") {
             self.trusted_proxies = value
                 .split(',')
                 .map(str::trim)
@@ -228,10 +228,10 @@ impl RendezvousConfig {
         if let Some(value) = env_usize("HYDRARGYUM_PONG_MISSES")? {
             self.pong_misses = value;
         }
-        if let Some(value) = env::var("HYDRARGYUM_TURN_URL").ok() {
+        if let Ok(value) = env::var("HYDRARGYUM_TURN_URL") {
             self.turn_url = Some(value);
         }
-        if let Some(value) = env::var("HYDRARGYUM_TURN_SECRET").ok() {
+        if let Ok(value) = env::var("HYDRARGYUM_TURN_SECRET") {
             self.turn_secret = Some(value.into_bytes());
         }
         Ok(())

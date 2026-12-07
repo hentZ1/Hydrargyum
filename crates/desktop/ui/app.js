@@ -383,27 +383,42 @@ async function saveSettings() {
 
 async function detectPublicIp() {
   if (!hasTauri) return;
+  if (calling || hangingUp || currentStatus) {
+    el.detectIpStatus.textContent = "Encerre a chamada para detectar a porta com UPnP.";
+    el.detectIpStatus.style.color = "var(--danger)";
+    return;
+  }
   el.detectIp.disabled = true;
   el.detectIp.textContent = "Detectando…";
   el.detectIpStatus.textContent = "";
   try {
     const ip = await invoke("settings_detect_ip");
-    const host = formatHostForUrl(ip);
+    let host = formatHostForUrl(ip);
     if (!host) throw new Error("o serviço não retornou um IP público");
     let port = 9000;
 
-    // Com UPnP ativo, usa a porta externa realmente mapeada pelo roteador.
+    // Com UPnP ativo, a URL precisa usar o IP externo do roteador (o IGD é
+    // IPv4); misturar um IPv6 detectado localmente com a porta mapeada geraria
+    // um endereço inalcançável.
     if (el.upnpToggle.checked) {
       try {
         const result = await invoke("upnp_add_mapping");
         if (result.success && result.external_port) {
           port = result.external_port;
+          if (result.external_ip) host = formatHostForUrl(result.external_ip);
+          else if (host.startsWith("[")) {
+            await invoke("upnp_remove_mapping").catch(() => {});
+            throw new Error("o roteador não informou o IP externo IPv4 do mapeamento");
+          }
         }
-      } catch {}
+      } catch (error) {
+        const detail = typeof error === "string" ? error : error?.message || "";
+        if (detail) throw new Error(detail);
+      }
     }
 
     el.advertiseUrl.value = "wss://" + host + ":" + port;
-    el.detectIpStatus.textContent = "IP detectado: " + ip + " (porta " + port + ")";
+    el.detectIpStatus.textContent = "IP detectado: " + host + " (porta " + port + ")";
     el.detectIpStatus.style.color = "var(--success)";
   } catch (error) {
     const detail = (typeof error === "string" ? error : error?.message || "").trim();
@@ -421,7 +436,7 @@ async function detectPublicIp() {
 
 async function testUpnp() {
   if (!hasTauri) return;
-  if (currentStatus) {
+  if (calling || hangingUp || currentStatus) {
     el.upnpStatus.textContent = "Encerre a chamada para testar o UPnP.";
     el.upnpStatus.style.color = "var(--danger)";
     return;
@@ -433,7 +448,6 @@ async function testUpnp() {
   try {
     const result = await invoke("upnp_add_mapping");
     if (!result?.success) {
-      el.advertiseUrl.value = "";
       el.upnpStatus.textContent = "UPnP falhou: " + (result?.error || "erro desconhecido");
       el.upnpStatus.style.color = "var(--danger)";
       return;
@@ -451,7 +465,6 @@ async function testUpnp() {
       removalError = typeof error === "string" ? error : error?.message || "erro ao remover";
     }
 
-    el.advertiseUrl.value = "";
     const onde = host ? " em " + host : "";
     if (removalError) {
       el.upnpStatus.textContent =
@@ -465,7 +478,6 @@ async function testUpnp() {
       el.upnpStatus.style.color = "var(--success)";
     }
   } catch (error) {
-    el.advertiseUrl.value = "";
     el.upnpStatus.textContent = "Erro ao testar UPnP: " + error;
     el.upnpStatus.style.color = "var(--danger)";
   } finally {
