@@ -134,8 +134,8 @@ impl Default for SessionConfig {
             display_name: "Hydrargyum".to_owned(),
             enable_audio: true,
             transport: TransportConfig::default(),
-            signaling_timeout: Duration::from_secs(8),
-            join_timeout: Duration::from_secs(15),
+            signaling_timeout: Duration::from_secs(6),
+            join_timeout: Duration::from_secs(12),
             room_secret: RoomSecret::generate(32).expect("geração de room secret"),
             allow_insecure_transport: false,
             intent: SessionIntent::Create,
@@ -354,12 +354,13 @@ impl CallSession {
             config.room = derive_room_id(&config.room_secret);
         }
 
-        // No modo hospedado, o endereço local do servidor embutido tem
-        // precedência sobre qualquer URL pública configurada.
-        let rendezvous_url = config
-            .rendezvous_addr
-            .clone()
-            .or_else(|| (!config.rendezvous_url.is_empty()).then(|| config.rendezvous_url.clone()))
+        // O endereço público (advertise_url) tem precedência sobre o endereço
+        // local do servidor embutido (rendezvous_addr), pois convidados remotos
+        // não podem alcançar 127.0.0.1. O endereço local só é usado como
+        // fallback quando não há URL pública configurada (ex.: testes locais).
+        let rendezvous_url = (!config.rendezvous_url.is_empty())
+            .then(|| config.rendezvous_url.clone())
+            .or_else(|| config.rendezvous_addr.clone())
             .unwrap_or_default();
 
         let (mut signaling, signaling_rx) = if let Some(fingerprint) = config.tls_fingerprint {

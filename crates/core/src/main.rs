@@ -7,9 +7,9 @@ use hydrargyum::modules::protocol::validate_rendezvous_url;
 use hydrargyum::modules::webrtc_transport::TransportConfig;
 
 /// Limite para estabelecer a sessão (WebSocket + registro na sala).
-/// 25s é suficiente para a maioria das conexões diretas; além disso o
+/// 20s é suficiente para a maioria das conexões diretas; além disso o
 /// usuário já deveria ter feedback de erro.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Limite para o encerramento gracioso depois do Ctrl+C.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 

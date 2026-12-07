@@ -31,8 +31,8 @@ const TURN_CREDENTIAL_TTL_SECONDS: u64 = 3600;
 const CONNECTION_WINDOW: Duration = Duration::from_secs(60);
 const REAPER_INTERVAL: Duration = Duration::from_secs(1);
 const PING_PAYLOAD: &[u8] = b"hydrargyum-ping";
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PENDING_HANDSHAKES: usize = 64;
 /// Teto do WebSocket, bem acima do limite da aplicação: mensagens entre 64 KiB
 /// e este valor recebem `ErrorCode::RateLimited` em JSON; acima disso o quadro
