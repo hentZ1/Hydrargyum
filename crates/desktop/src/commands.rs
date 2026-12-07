@@ -195,13 +195,25 @@ pub async fn create_call(
             }
             upnp_mapped = true;
         } else if let Some(error) = result.error {
-            // Se UPnP está ativado mas não houve resposta do roteador, não adianta
-            // continuar: o convite anunciaria um endereço inalcançável e o
-            // convidado levaria timeout ao tentar conectar.
-            log::debug!("UPnP não mapeou a porta: {error}");
-            return Err(format!(
-                "UPnP não respondeu ({error}). Configure a URL anunciada manualmente em Configurações ou desative o port forwarding automático.",
-            ));
+            // UPnP não respondeu: desativa automaticamente o port forwarding
+            // automático para não travar tentativas futuras, e continua sem UPnP.
+            log::warn!("UPnP não respondeu ({error}); desativando port forwarding automático");
+            settings.auto_upnp = Some(false);
+            let _ = settings.save();
+        }
+    }
+
+    // Se ainda não há porta detectada (UPnP desativado ou falhou), detecta o IP
+    // público automaticamente para que o usuário não precise configurá-lo.
+    if detected_port.is_none() && settings.advertise_url_or_default().is_empty() {
+        match crate::settings::detect_public_ip().await {
+            Ok(public_ip) => {
+                settings.advertise_url = Some(format!("wss://{public_ip}:9000"));
+                log::info!("IP público detectado automaticamente: {public_ip}");
+            }
+            Err(error) => {
+                log::warn!("não foi possível detectar IP público automaticamente: {error}");
+            }
         }
     }
 
@@ -211,14 +223,18 @@ pub async fn create_call(
     if detected_port.is_none() {
         if let Some(port) = find_available_port(9000) {
             detected_port = Some(port);
-            let host = settings
-                .advertise_url_or_default()
-                .trim_start_matches("wss://")
-                .split(':')
-                .next()
-                .unwrap_or("0.0.0.0")
-                .to_owned();
-            settings.advertise_url = Some(format!("wss://{host}:{port}"));
+            // Atualiza a porta no advertise_url mantendo o IP já detectado.
+            if let Some(url) = &settings.advertise_url {
+                let host = url
+                    .trim_start_matches("wss://")
+                    .split(':')
+                    .next()
+                    .unwrap_or("0.0.0.0")
+                    .to_owned();
+                settings.advertise_url = Some(format!("wss://{host}:{port}"));
+            } else {
+                settings.advertise_url = Some(format!("wss://0.0.0.0:{port}"));
+            }
         } else {
             return Err("nenhuma porta disponível para o Rendezvous".to_owned());
         }
@@ -275,16 +291,55 @@ pub async fn join_call(
     state: State<'_, AppState>,
     request: JoinRequest,
 ) -> Result<SessionStatus, String> {
+    let invite_text = request.invite.trim();
     let config = SessionConfig::join_from_invite(
-        request.invite.trim(),
+        invite_text,
         display_name(request.name),
         request.audio,
     )
     .map_err(|_| "convite inválido".to_owned())?;
 
-    start_session(app, state, config)
-        .await
-        .map_err(session_error)
+    // Extrai o host do convite para tentar outras portas se a conexão falhar.
+    let host = config
+        .rendezvous_url
+        .trim_start_matches("wss://")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_owned();
+
+    // Portas a tentar, começando pela especificada no convite.
+    let invite_port: u16 = config
+        .rendezvous_url
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.trim_end_matches('/').parse().ok())
+        .unwrap_or(9000);
+    let ports_to_try: Vec<u16> = std::iter::once(invite_port)
+        .chain((9000..=9010).filter(|&p| p != invite_port))
+        .collect();
+
+    let mut last_error: Option<String> = None;
+    for port in ports_to_try {
+        let mut attempt_config = config.clone();
+        attempt_config.rendezvous_url = format!("wss://{host}:{port}");
+
+        match start_session(app.clone(), state.clone(), attempt_config).await {
+            Ok(status) => return Ok(status),
+            Err(error) => {
+                last_error = Some(session_error(error));
+                // Se o erro não é de conexão/timeout, não adianta tentar outras portas.
+                if !last_error.as_ref().unwrap().contains("tempo limite")
+                    && !last_error.as_ref().unwrap().contains("Timeout")
+                {
+                    break;
+                }
+                log::debug!("porta {port} falhou, tentando próxima");
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| "não foi possível conectar em nenhuma porta".to_owned()))
 }
 
 /// Devolve o convite da chamada ativa para exibição em texto na interface.
