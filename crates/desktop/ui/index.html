@@ -33,6 +33,10 @@
           spellcheck="false"
         />
         <div class="buttons">
+          <label class="toggle-label" style="display:inline-flex; align-items:center; gap:6px; margin-right:12px; font-size:0.9rem;">
+            <input type="checkbox" id="create-turn-toggle" />
+            <span>Usar servidor TURN (coturn)</span>
+          </label>
           <button id="create" class="raised">Criar chamada</button>
           <button id="join" class="flat">Entrar com convite</button>
           <button id="hangup" class="flat danger" disabled>Desligar</button>

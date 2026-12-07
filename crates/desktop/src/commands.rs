@@ -25,6 +25,9 @@ const ABORT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 pub struct CreateRequest {
     pub name: String,
     pub audio: bool,
+    /// Se o host deve subir um servidor TURN (coturn) temporário para
+    /// auxiliar convidados atrás de NATs restritivos.
+    pub enable_turn: bool,
 }
 
 /// Dados da tela de entrada para entrar com um convite.
@@ -52,6 +55,9 @@ pub struct ActiveCall {
     /// Se `create_call` conseguiu criar um mapeamento UPnP para esta chamada.
     /// Só é true quando o roteador respondeu e o port forwarding foi efetivado.
     pub upnp_mapped: bool,
+    /// Servidor TURN (coturn) temporário subido pelo host para NAT traversal.
+    /// Só é Some quando o host criou a chamada com TURN habilitado.
+    pub turn_server: Option<hydrargyum::modules::turn_server::TurnServer>,
 }
 
 impl ActiveCall {
@@ -153,6 +159,7 @@ pub async fn start_session(
             finished,
             invite_text,
             upnp_mapped: false,
+            turn_server: None,
         });
     }
 
@@ -161,6 +168,8 @@ pub async fn start_session(
 
 /// Cria uma chamada. O host sobe seu próprio Rendezvous local.
 /// Se UPnP estiver ativado, tenta abrir a porta 9000 no roteador.
+/// Se `enable_turn` for true, sobe um servidor TURN (coturn) temporário
+/// para auxiliar convidados atrás de NATs restritivos.
 #[tauri::command]
 pub async fn create_call(
     app: tauri::AppHandle,
@@ -168,12 +177,34 @@ pub async fn create_call(
     request: CreateRequest,
 ) -> Result<SessionStatus, String> {
     use crate::config::signaling_mode;
+    use hydrargyum::modules::turn_server::TurnServer;
     use hydrargyum::modules::webrtc_transport::TransportConfig;
 
     let mut settings = AppSettings::load();
     let name = display_name(request.name);
 
-    // Constrói a configuração de transporte com credenciais TURN se configuradas.
+    // Sobe o coturn temporário se o host solicitou TURN.
+    // Isso acontece ANTES de criar a sessão para que as credenciais
+    // estejam disponíveis no Rendezvous quando o convidado se registrar.
+    let mut turn_server: Option<TurnServer> = None;
+    if request.enable_turn {
+        match TurnServer::spawn().await {
+            Ok(ts) => {
+                turn_server = Some(ts);
+                log::info!(
+                    "coturn temporário iniciado: {}",
+                    turn_server.as_ref().unwrap().config().turn_url
+                );
+            }
+            Err(error) => {
+                log::warn!("não foi possível iniciar o coturn: {error}");
+                return Err(format!("não foi possível iniciar o servidor TURN: {error}"));
+            }
+        }
+    }
+
+    // Constrói a configuração de transporte com credenciais TURN se configuradas
+    // nas settings (para uso direto do WebRTC, independente do coturn).
     let mut transport = TransportConfig::default();
     if let (Some(url), Some(username), Some(password)) = (
         &settings.turn_url,
@@ -273,6 +304,9 @@ pub async fn create_call(
             display_name: name,
             enable_audio: request.audio,
             transport,
+            // Passa a config do coturn para o Rendezvous gerar credenciais TURN
+            // temporárias para o convidado.
+            turn_config: turn_server.as_ref().map(|ts| ts.config().clone()),
             ..SessionConfig::default()
         },
     };
@@ -285,6 +319,7 @@ pub async fn create_call(
             if upnp_mapped {
                 let _ = upnp::upnp_remove_mapping().await;
             }
+            // O TurnServer será dropado aqui (saindo do escopo), encerrando o coturn.
             return Err(session_error(error));
         }
     };
@@ -296,6 +331,7 @@ pub async fn create_call(
         && let Some(active) = guard.as_mut()
     {
         active.upnp_mapped = true;
+        active.turn_server = turn_server;
     }
 
     Ok(initial_status)

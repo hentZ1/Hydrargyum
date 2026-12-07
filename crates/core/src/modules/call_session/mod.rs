@@ -104,6 +104,9 @@ pub struct SessionConfig {
     /// Quando preenchido, o host sobe um Rendezvous TLS e anuncia
     /// `advertise_url` no convite, em vez de depender de um servidor externo.
     pub embedded_server: Option<EmbeddedServerConfig>,
+    /// Configuração do servidor TURN (coturn) temporário, quando o host sobe
+    /// um coturn para auxiliar convidados atrás de NATs restritivos.
+    pub turn_config: Option<crate::modules::turn_server::TurnServerConfig>,
     /// Impressão digital do certificado TLS do host: gerada por quem cria a
     /// sala e lida do convite por quem entra. Fixa a confiança no convite.
     pub tls_fingerprint: Option<[u8; TLS_FINGERPRINT_LEN]>,
@@ -129,6 +132,7 @@ impl Default for SessionConfig {
             rendezvous_url: String::new(),
             rendezvous_addr: None,
             embedded_server: None,
+            turn_config: None,
             tls_fingerprint: None,
             room: String::new(),
             display_name: "Hydrargyum".to_owned(),
@@ -324,6 +328,15 @@ impl CallSession {
                     server_config.bind = embedded.bind.parse().map_err(|_| {
                         SessionError::Rendezvous("endereço de bind do host inválido".to_owned())
                     })?;
+                    // Aplica credenciais TURN do coturn temporário, se configurado.
+                    if let Some(turn_config) = &config.turn_config {
+                        server_config.turn_url = Some(turn_config.turn_url.clone());
+                        server_config.turn_secret = Some(turn_config.turn_secret.clone());
+                        log::info!(
+                            "TURN configurado no Rendezvous: {}",
+                            turn_config.turn_url
+                        );
+                    }
                     let (server, addr) =
                         RendezvousServer::bind_tls_with_config(&embedded.bind, &tls, server_config)
                             .await

@@ -30,6 +30,7 @@ const el = {
   upnpToggle: document.querySelector("#upnp-toggle"),
   upnpStatus: document.querySelector("#upnp-status"),
   upnpTest: document.querySelector("#upnp-test"),
+  createTurnToggle: document.querySelector("#create-turn-toggle"),
   turnUrl: document.querySelector("#turn-url"),
   turnUsername: document.querySelector("#turn-username"),
   turnPassword: document.querySelector("#turn-password"),
@@ -225,7 +226,11 @@ async function startCall(kind) {
     const command = kind === "create" ? "create_call" : "join_call";
     const request =
       kind === "create"
-        ? { name: el.name.value.trim() || "Você", audio: true }
+        ? {
+            name: el.name.value.trim() || "Você",
+            audio: true,
+            enable_turn: el.createTurnToggle.checked,
+          }
         : {
             name: el.name.value.trim() || "Você",
             audio: true,

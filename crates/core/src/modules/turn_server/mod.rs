@@ -1,0 +1,258 @@
+//! Gerenciamento do servidor TURN (coturn) temporário.
+//!
+//! Quando o host cria uma chamada, ele sobe um coturn temporário para
+//! fornecer credenciais de relay aos convidados que estão atrás de NATs
+//! restritivos. O coturn fica ativo durante toda a chamada e é encerrado
+//! quando a sessão termina.
+//!
+//! O fluxo é:
+//! 1. Host cria chamada → sobe Rendezvous + coturn temporário
+//! 2. Coturn gera credenciais temporárias (HMAC-SHA1, válidas por 1h)
+//! 3. Rendezvous passa as credenciais via IceConfig para o convidado
+//! 4. Convidado usa TURN como fallback quando conexão direta P2P falha
+//! 5. Chamada acaba → coturn é desligado
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use rand::RngCore;
+use sha1::Sha1;
+use tokio::process::{Child, Command};
+
+type HmacSha1 = Hmac<Sha1>;
+
+/// Configuração do servidor TURN temporário.
+#[derive(Clone, Debug)]
+pub struct TurnServerConfig {
+    /// URL do TURN (ex: turn:1.2.3.4:3478?transport=udp)
+    pub turn_url: String,
+    /// Segredo compartilhado para gerar credenciais HMAC-SHA1
+    pub turn_secret: Vec<u8>,
+    /// Endereço onde o coturn escuta
+    pub listen_addr: String,
+}
+
+/// Gerencia o ciclo de vida de um processo coturn temporário.
+///
+/// Quando este struct é dropado, o processo coturn é encerrado.
+pub struct TurnServer {
+    /// Processo filho do coturn.
+    child: Option<Child>,
+    /// Diretório temporário com arquivos de configuração (se aplicável).
+    _temp_dir: Option<PathBuf>,
+    /// Configuração efetiva do TURN.
+    config: TurnServerConfig,
+}
+
+impl TurnServer {
+    /// Sobe um coturn temporário para fornecer credenciais TURN durante a chamada.
+    ///
+    /// Procura o binário `coturn` ou `turnserver` no PATH. Se não encontrar,
+    /// retorna um erro informativo.
+    pub async fn spawn() -> Result<Self> {
+        // Gera um segredo aleatório para HMAC-SHA1 (compatível com coturn).
+        let mut secret_bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret_bytes);
+
+        // Porta de escuta do coturn (3478 é o padrão TURN).
+        let listen_port: u16 = 3478;
+        let turn_url = format!("turn:0.0.0.0:{listen_port}?transport=udp");
+
+        // Tenta encontrar o binário do coturn.
+        let binary = Self::find_coturn_binary()?;
+
+        // Cria um diretório temporário para arquivos de configuração/pid.
+        let temp_dir = env::temp_dir().join(format!("hydrargyum-coturn-{}", std::process::id()));
+        fs::create_dir_all(&temp_dir)
+            .context("não foi possível criar diretório temporário para o coturn")?;
+
+        let pid_file = temp_dir.join("coturn.pid");
+        let config_file = temp_dir.join("coturn.conf");
+
+        // Escreve arquivo de configuração do coturn.
+        let config_content = format!(
+            r#"no-stun
+listening-port={listen_port}
+min-port=49152
+max-port=65535
+pidfile="{}"
+realm=hydrargyum
+verbose
+"#,
+            pid_file.display()
+        );
+        fs::write(&config_file, config_content)
+            .context("não foi escrever arquivo de configuração do coturn")?;
+
+        // Monta argumentos para o coturn.
+        let args = vec![
+            "-c".to_owned(),
+            config_file.to_string_lossy().into_owned(),
+        ];
+
+        log::info!("Iniciando coturn temporário na porta {listen_port}");
+
+        let mut child = Command::new(&binary)
+            .args(&args)
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("não foi possível iniciar o coturn ({binary})"))?;
+
+        // Pequena pausa para o coturn inicializar.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        // Verifica se o processo ainda está vivo.
+        if child.try_wait().context("erro ao verificar status do coturn")?.is_some() {
+            anyhow::bail!("o coturn encerrou imediatamente após a inicialização");
+        }
+
+        Ok(Self {
+            child: Some(child),
+            _temp_dir: Some(temp_dir),
+            config: TurnServerConfig {
+                turn_url,
+                turn_secret: secret_bytes.to_vec(),
+                listen_addr: format!("0.0.0.0:{listen_port}"),
+            },
+        })
+    }
+
+    /// Encontra o binário do coturn no PATH.
+    fn find_coturn_binary() -> Result<String> {
+        for name in ["coturn", "turnserver"] {
+            if let Ok(path) = Self::which(name) {
+                return Ok(path);
+            }
+        }
+        anyhow::bail!(
+            "coturn não encontrado no PATH. Instale o coturn (ex: sudo apt install coturn) \
+             para usar o servidor TURN temporário."
+        )
+    }
+
+    /// Implementação simples de `which` para encontrar executáveis no PATH.
+    fn which(name: &str) -> Result<String> {
+        if let Ok(path) = env::var("PATH") {
+            for dir in path.split(':') {
+                let full = PathBuf::from(dir).join(name);
+                if full.is_file() {
+                    return Ok(full.to_string_lossy().into_owned());
+                }
+            }
+        }
+        anyhow::bail!("binário '{name}' não encontrado no PATH")
+    }
+
+    /// Retorna a configuração do TURN (URL e segredo).
+    pub fn config(&self) -> &TurnServerConfig {
+        &self.config
+    }
+}
+
+impl Drop for TurnServer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // Encerra o processo coturn.
+            let _ = child.start_kill();
+            let _ = child.try_wait();
+            log::info!("Coturn temporário encerrado");
+        }
+    }
+}
+
+/// Gera credenciais TURN temporárias usando HMAC-SHA1 (compatível com coturn).
+///
+/// O username é `{timestamp}:hydrargyum` e a credential é o HMAC-SHA1 do
+/// username usando o segredo compartilhado, codificado em base64.
+pub fn generate_turn_credentials(
+    turn_secret: &[u8],
+    ttl_seconds: u64,
+) -> (String, String) {
+    let exp_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        + ttl_seconds;
+    let username = format!("{exp_secs}:hydrargyum");
+
+    let mut mac = HmacSha1::new_from_slice(turn_secret)
+        .expect("HMAC-SHA1 aceita qualquer tamanho de chave");
+    mac.update(username.as_bytes());
+    let result = mac.finalize();
+    let code_bytes = result.into_bytes();
+    let credential = base64::engine::general_purpose::STANDARD.encode(code_bytes);
+
+    (username, credential)
+}
+
+/// Gera a lista de servidores ICE (STUN + TURN com credenciais temporárias).
+pub fn generate_ice_servers(
+    turn_url: &str,
+    turn_secret: &[u8],
+    ttl_seconds: u64,
+) -> Vec<IceServerInit> {
+    let mut servers = Vec::new();
+
+    // STUN público sempre incluído.
+    servers.push(IceServerInit {
+        urls: vec!["stun:stun.cloudflare.com:3478".to_owned()],
+        username: None,
+        credential: None,
+    });
+
+    // TURN com credenciais temporárias HMAC-SHA1.
+    let (username, credential) = generate_turn_credentials(turn_secret, ttl_seconds);
+    servers.push(IceServerInit {
+        urls: vec![turn_url.to_owned()],
+        username: Some(username),
+        credential: Some(credential),
+    });
+
+    servers
+}
+
+/// Representação de um servidor ICE para envio via signaling.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct IceServerInit {
+    pub urls: Vec<String>,
+    pub username: Option<String>,
+    pub credential: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_turn_credentials_produces_valid_format() {
+        let secret = b"teste-de-segredo-32-bytes-abcdefgh";
+        let (username, credential) = generate_turn_credentials(secret, 3600);
+
+        // Username deve conter timestamp e sufixo.
+        assert!(username.contains(":hydrargyum"));
+        // Credential não vazia.
+        assert!(!credential.is_empty());
+        // Base64 válido.
+        assert!(base64::engine::general_purpose::STANDARD.decode(&credential).is_ok());
+    }
+
+    #[test]
+    fn generate_ice_servers_includes_stun_and_turn() {
+        let secret = b"teste-de-segredo-32-bytes-abcdefgh";
+        let servers = generate_ice_servers("turn:1.2.3.4:3478?transport=udp", secret, 3600);
+
+        assert_eq!(servers.len(), 2);
+        assert!(servers[0].urls.iter().any(|u| u.starts_with("stun:")));
+        assert!(servers[0].username.is_none());
+        assert!(servers[0].credential.is_none());
+
+        assert!(servers[1].urls.iter().any(|u| u.starts_with("turn:")));
+        assert!(servers[1].username.is_some());
+        assert!(servers[1].credential.is_some());
+    }
+}
