@@ -44,6 +44,7 @@ jobs:
         with:
           node-version: lts/*
           cache: npm
+          cache-dependency-path: ./crates/desktop/package-lock.json
 
       - name: Instalar Rust (stable)
         uses: dtolnay/rust-toolchain@stable
