@@ -192,7 +192,13 @@ pub async fn create_call(
             }
             upnp_mapped = true;
         } else if let Some(error) = result.error {
+            // Se UPnP está ativado mas não houve resposta do roteador, não adianta
+            // continuar: o convite anunciaria um endereço inalcançável e o
+            // convidado levaria timeout ao tentar conectar.
             log::debug!("UPnP não mapeou a porta: {error}");
+            return Err(format!(
+                "UPnP não respondeu ({error}). Configure a URL anunciada manualmente em Configurações ou desative o port forwarding automático.",
+            ));
         }
     }
 

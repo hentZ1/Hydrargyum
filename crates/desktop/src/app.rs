@@ -51,7 +51,7 @@ async fn remove_upnp_mapping(app_handle: &tauri::AppHandle) {
     let _guard = state.upnp_lock.lock().await;
     let result = crate::upnp::upnp_remove_mapping().await;
     if !result.success && let Some(error) = result.error {
-        log::warn!("falha ao remover mapeamento UPnP ao sair: {error}");
+        log::debug!("falha ao remover mapeamento UPnP ao sair: {error}");
     }
 }
 
