@@ -102,6 +102,24 @@
         </div>
 
         <div class="settings-group">
+          <label class="settings-label">Servidor TURN (relê de mídia)</label>
+          <p class="settings-hint">
+            Usado quando a conexão direta P2P falha (NAT restritivo ou
+            firewall corporativo). O áudio passa pelo servidor TURN como
+            relé. Deixe vazio para não usar TURN.
+          </p>
+          <div class="settings-row">
+            <input type="text" id="turn-url" placeholder="turn:seu-servidor:3478" />
+          </div>
+          <div class="settings-row">
+            <input type="text" id="turn-username" placeholder="Usuário do TURN" />
+          </div>
+          <div class="settings-row">
+            <input type="password" id="turn-password" placeholder="Senha do TURN" />
+          </div>
+        </div>
+
+        <div class="settings-group">
           <label class="settings-label">Port forwarding automático (UPnP)</label>
           <p class="settings-hint">
             Tenta abrir automaticamente a porta 9000 no roteador para que

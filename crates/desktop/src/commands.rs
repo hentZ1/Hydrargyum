@@ -168,9 +168,23 @@ pub async fn create_call(
     request: CreateRequest,
 ) -> Result<SessionStatus, String> {
     use crate::config::signaling_mode;
+    use hydrargyum::modules::webrtc_transport::TransportConfig;
 
     let mut settings = AppSettings::load();
     let name = display_name(request.name);
+
+    // Constrói a configuração de transporte com credenciais TURN se configuradas.
+    let mut transport = TransportConfig::default();
+    if let (Some(url), Some(username), Some(password)) = (
+        &settings.turn_url,
+        &settings.turn_username,
+        &settings.turn_password,
+    ) {
+        transport = transport
+            .with_turn(url.clone(), username.clone(), password.clone())
+            .map_err(|e| format!("configuração TURN inválida: {e}"))?;
+        log::info!("servidor TURN configurado: {}", url);
+    }
 
     // Validação cedo: se o usuário deixou o placeholder ou uma URL inválida,
     // falha antes de abrir portas no roteador.
@@ -251,7 +265,16 @@ pub async fn create_call(
         crate::config::SignalingMode::Hosted {
             bind,
             advertise_url,
-        } => SessionConfig::create_hosted(bind, advertise_url, name, request.audio),
+        } => SessionConfig {
+            embedded_server: Some(hydrargyum::modules::call_session::EmbeddedServerConfig {
+                bind,
+                advertise_url,
+            }),
+            display_name: name,
+            enable_audio: request.audio,
+            transport,
+            ..SessionConfig::default()
+        },
     };
     let state_for_session = state.clone();
     let initial_status = match start_session(app, state_for_session, config).await {
@@ -292,12 +315,25 @@ pub async fn join_call(
     request: JoinRequest,
 ) -> Result<SessionStatus, String> {
     let invite_text = request.invite.trim();
-    let config = SessionConfig::join_from_invite(
+    let mut config = SessionConfig::join_from_invite(
         invite_text,
         display_name(request.name),
         request.audio,
     )
     .map_err(|_| "convite inválido".to_owned())?;
+
+    // Aplica credenciais TURN se configuradas nas settings.
+    let settings = AppSettings::load();
+    if let (Some(url), Some(username), Some(password)) = (
+        &settings.turn_url,
+        &settings.turn_username,
+        &settings.turn_password,
+    ) {
+        config.transport = config
+            .transport
+            .with_turn(url.clone(), username.clone(), password.clone())
+            .map_err(|e| format!("configuração TURN inválida: {e}"))?;
+    }
 
     // Extrai o host do convite para tentar outras portas se a conexão falhar.
     let host = config
