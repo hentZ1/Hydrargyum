@@ -53,10 +53,11 @@ jobs:
       - name: Cache do Cargo
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: "./src-tauri -> target"
+          workspaces: "./crates/desktop -> target"
 
       - name: Instalar dependências do frontend
         run: npm ci
+        working-directory: ./crates/desktop
 
       - name: Build e release
         uses: tauri-apps/tauri-action@v0
