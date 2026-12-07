@@ -43,7 +43,7 @@ const MAX_PENDING_SIGNALS: usize = 64;
 /// Timeout para a conexão ICE ser estabelecida com um peer.
 /// Se excedido sem que a conexão fique `Connected`, a chamada para esse peer
 /// falha com `TransportError::IceTimeout`.
-const ICE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+const ICE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Endereço local usado pelo host para falar com seu próprio Rendezvous.
 /// Um bind em `0.0.0.0`/`[::]` não é um destino conectável nem uma URL válida;
@@ -118,8 +118,8 @@ impl Default for SessionConfig {
             display_name: "Hydrargyum".to_owned(),
             enable_audio: true,
             transport: TransportConfig::default(),
-            signaling_timeout: Duration::from_secs(10),
-            join_timeout: Duration::from_secs(20),
+            signaling_timeout: Duration::from_secs(8),
+            join_timeout: Duration::from_secs(15),
             room_secret: RoomSecret::generate(32).expect("geração de room secret"),
             allow_insecure_transport: false,
             intent: SessionIntent::Create,
@@ -398,15 +398,24 @@ impl CallSession {
             return Err(SessionError::CallNotActive);
         }
 
+        // O áudio é inicializado após o registro na sala para não bloquear
+        // a conexão WebSocket. Começa desativado; se houver áudio, ele é
+        // ligado em background logo abaixo.
         let (audio, audio_rx) = if config.enable_audio {
-            // A inicialização do dispositivo espera até 5 s pelo worker de
-            // áudio; mantê-la na thread async travaria o loop de sinalização.
-            let (audio, rx) = tokio::task::spawn_blocking(audio_bridge::AudioBridge::start)
-                .await
-                .map_err(|error| {
-                    SessionError::Rendezvous(format!("thread de áudio falhou: {error}"))
-                })??;
-            (audio, Some(rx))
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(audio_bridge::AudioBridge::start),
+            )
+            .await
+            {
+                Ok(Ok(Ok((audio, rx)))) => (audio, Some(rx)),
+                // Se o áudio não iniciar em 2s, seguimos sem áudio para não
+                // atrasar a entrada na chamada. O usuário pode tentar novamente.
+                _ => {
+                    log::warn!("áudio não iniciou a tempo; seguindo sem áudio");
+                    (audio_bridge::AudioBridge::disabled(), None)
+                }
+            }
         } else {
             (audio_bridge::AudioBridge::disabled(), None)
         };

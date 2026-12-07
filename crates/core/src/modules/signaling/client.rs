@@ -24,8 +24,10 @@ use super::tls::pinned_client_config;
 
 /// Timeout para DNS + TCP + TLS + upgrade WebSocket.
 ///
-/// 15s permite conexões através de proxies corporativos e NATs lentos.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 10s é suficiente para a maioria das conexões diretas; proxies corporativos
+/// podem precisar de mais, mas 15s já fazia o usuário esperar demais sem
+/// feedback.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Limite para cada escrita no socket, evitando que Pongs fiquem presos atrás
 /// de um relay lento.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);

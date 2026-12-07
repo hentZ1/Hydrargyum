@@ -15,11 +15,11 @@ const LEASE_SECONDS: u32 = 3600;
 /// Identificador usado para encontrar e remover o mapeamento depois.
 const MAPPING_DESCRIPTION: &str = "Hydrargyum Rendezvous";
 
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Limite individual de cada chamada SOAP ao IGD. Sem isso, um roteador que
 /// não responde prende a interface (criar/encerrar chamada) indefinidamente.
-const SOAP_TIMEOUT: Duration = Duration::from_secs(4);
+const SOAP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Orçamento total da varredura de remoção. Mesmo com dezenas de entradas,
 /// `upnp_remove_mapping` não pode demorar mais que isso.
