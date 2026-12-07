@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use hydrargyum::modules::call_session::{
     CallSession, SessionConfig, SessionError, SessionStatus, ShutdownHandle,
+    find_available_port,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
@@ -181,6 +182,7 @@ pub async fn create_call(
     // UPnP acontece FORA do `join_lock` (que só é tomado em `start_session`):
     // uma chamada SOAP lenta não pode bloquear entrada/saída de chamadas.
     let mut upnp_mapped = false;
+    let mut detected_port: Option<u16> = None;
     if settings.auto_upnp_or_default() {
         let _upnp_guard = state.upnp_lock.lock().await;
         let result = upnp::upnp_add_mapping().await;
@@ -189,6 +191,7 @@ pub async fn create_call(
             // O convite precisa anunciar exatamente o endereço mapeado.
             if let (Some(ip), Some(port)) = (result.external_ip, result.external_port) {
                 settings.advertise_url = Some(format!("wss://{ip}:{port}"));
+                detected_port = Some(port);
             }
             upnp_mapped = true;
         } else if let Some(error) = result.error {
@@ -202,7 +205,33 @@ pub async fn create_call(
         }
     }
 
-    let config = match signaling_mode(&settings).await? {
+    // Se UPnP não está ativado (ou não mapeou), tenta encontrar uma porta
+    // disponível localmente começando por 9000, para que o host possa iniciar
+    // o Rendezvous mesmo quando a porta padrão estiver ocupada.
+    if detected_port.is_none() {
+        if let Some(port) = find_available_port(9000) {
+            detected_port = Some(port);
+            let host = settings
+                .advertise_url_or_default()
+                .trim_start_matches("wss://")
+                .split(':')
+                .next()
+                .unwrap_or("0.0.0.0")
+                .to_owned();
+            settings.advertise_url = Some(format!("wss://{host}:{port}"));
+        } else {
+            return Err("nenhuma porta disponível para o Rendezvous".to_owned());
+        }
+    }
+
+    let mut mode = signaling_mode(&settings).await?;
+    // Se detectamos uma porta diferente de 9000, atualiza o bind do servidor
+    // para escutar nessa porta (caso a padrão esteja ocupada).
+    if let Some(port) = detected_port {
+        let crate::config::SignalingMode::Hosted { bind, .. } = &mut mode;
+        *bind = format!("0.0.0.0:{port}");
+    }
+    let config = match mode {
         crate::config::SignalingMode::Hosted {
             bind,
             advertise_url,

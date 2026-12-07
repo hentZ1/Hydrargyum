@@ -57,6 +57,22 @@ fn local_wss_url(addr: SocketAddr) -> String {
     format!("wss://{}", SocketAddr::new(ip, addr.port()))
 }
 
+/// Tenta vincular a porta `preferred_port`. Se estiver ocupada, pede ao SO
+/// uma porta livre instantaneamente via `bind(0)`.
+///
+/// Retorna a porta efetivamente disponível ou `None` se falhar.
+pub fn find_available_port(preferred_port: u16) -> Option<u16> {
+    // Tenta a porta preferida primeiro (9000 por padrão).
+    if std::net::TcpListener::bind(("0.0.0.0", preferred_port)).is_ok() {
+        return Some(preferred_port);
+    }
+    // Porta ocupada: pede ao kernel uma porta efêmera livre. Isso é instantâneo
+    // e não requer varredura sequencial.
+    std::net::TcpListener::bind(("0.0.0.0", 0))
+        .ok()
+        .and_then(|listener| listener.local_addr().ok().map(|addr| addr.port()))
+}
+
 /// Intenção do participante. O papel (host vs. convidado) vem do fluxo, nunca
 /// de uma escolha manual na interface.
 #[derive(Clone, Debug)]
