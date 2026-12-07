@@ -37,7 +37,8 @@ jobs:
             libasound2-dev \
             libopus-dev \
             cmake \
-            pkg-config
+            pkg-config \
+            coturn
 
       - name: Instalar Node
         uses: actions/setup-node@v4
