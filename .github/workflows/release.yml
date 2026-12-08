@@ -16,7 +16,14 @@ jobs:
       matrix:
         include:
           - platform: ubuntu-22.04
+            coturn_platform: linux
+            coturn_arch: x64
           - platform: windows-latest
+            coturn_platform: win
+            coturn_arch: x64
+          - platform: macos-latest
+            coturn_platform: mac
+            coturn_arch: arm64
 
     runs-on: ${{ matrix.platform }}
 
@@ -37,8 +44,7 @@ jobs:
             libasound2-dev \
             libopus-dev \
             cmake \
-            pkg-config \
-            coturn
+            pkg-config
 
       - name: Instalar Node
         uses: actions/setup-node@v4
@@ -50,8 +56,16 @@ jobs:
       - name: Instalar Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
-      # Se o projeto for um workspace com `target/` na raiz, troque por
-      # "./ -> target".
+      # Baixar binário vendored do coturn para a plataforma alvo
+      - name: Baixar coturn vendored
+        run: |
+          chmod +x .github/scripts/download-coturn.sh
+          .github/scripts/download-coturn.sh \
+            ${{ matrix.coturn_platform }} \
+            ${{ matrix.coturn_arch }} \
+            ./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}
+
+      # Cache do Cargo
       - name: Cache do Cargo
         uses: swatinem/rust-cache@v2
         with:
@@ -68,6 +82,6 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "Hydrargyum v__VERSION__"
-          releaseBody: "Instaladores para Windows e Linux."
+          releaseBody: "Instaladores para Windows, Linux e macOS."
           releaseDraft: true
           prerelease: false

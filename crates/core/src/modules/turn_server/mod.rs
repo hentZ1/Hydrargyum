@@ -14,7 +14,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -122,24 +122,116 @@ verbose
         })
     }
 
-    /// Encontra o binário do coturn no PATH.
+    /// Encontra o binário do coturn.
+    ///
+    /// A ordem de busca é:
+    /// 1. Binário vendored nos recursos da aplicação (relativo ao executável)
+    /// 2. Binário vendored no diretório de trabalho atual (desenvolvimento)
+    /// 3. Binário no PATH do sistema
     fn find_coturn_binary() -> Result<String> {
+        // 1. Tentar binário vendored nos recursos da aplicação
+        if let Some(vendored) = Self::find_vendored_binary()? {
+            log::info!("Usando coturn vendored: {}", vendored);
+            return Ok(vendored);
+        }
+
+        // 2. Fallback para PATH do sistema
         for name in ["coturn", "turnserver"] {
             if let Ok(path) = Self::which(name) {
+                log::info!("Usando coturn do PATH: {}", path);
                 return Ok(path);
             }
         }
+
         anyhow::bail!(
-            "coturn não encontrado no PATH. Instale o coturn (ex: sudo apt install coturn) \
-             para usar o servidor TURN temporário."
+            "coturn não encontrado. Verifique se os binários vendored estão em \
+             resources/coturn/ ou instale o coturn no sistema (ex: sudo apt install coturn)"
         )
+    }
+
+    /// Procura o binário vendored do coturn nos recursos da aplicação.
+    ///
+    /// O binário vendored é esperado na estrutura:
+    /// resources/coturn/<plataforma>-<arquitetura>/coturn[.exe]
+    ///
+    /// No Tauri, os recursos ficam relativos ao executável da aplicação.
+    fn find_vendored_binary() -> Result<Option<String>> {
+        let platform = Self::platform_name();
+        let arch = Self::arch_name();
+        let exe_name = if cfg!(target_os = "windows") {
+            "coturn.exe"
+        } else {
+            "coturn"
+        };
+
+        // Candidatos de diretório base para procurar recursos
+        let mut base_dirs: Vec<PathBuf> = Vec::new();
+
+        // Diretório do executável atual
+        if let Ok(exe_path) = env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                // No macOS, o executável está dentro do .app bundle:
+                // MyApp.app/Contents/MacOS/MyApp -> Recursos em MyApp.app/Contents/Resources/
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some(contents_dir) = exe_dir.parent() {
+                        if let Some(app_dir) = contents_dir.parent() {
+                            if app_dir.file_name().and_then(|n| n.to_str()) == Some("MacOS") {
+                                if let Some(resources) = app_dir.parent() {
+                                    base_dirs.push(resources.join("Resources"));
+                                }
+                            }
+                        }
+                    }
+                }
+                base_dirs.push(exe_dir.join("resources"));
+            }
+        }
+
+        // Diretório de trabalho atual (para desenvolvimento)
+        if let Ok(cwd) = env::current_dir() {
+            base_dirs.push(cwd.join("crates/desktop/resources/coturn"));
+            base_dirs.push(cwd.join("resources/coturn"));
+        }
+
+        // Procurar em cada diretório base
+        for base in &base_dirs {
+            let candidate = base
+                .join("coturn")
+                .join(format!("{platform}-{arch}"))
+                .join(exe_name);
+            if candidate.is_file() {
+                return Ok(Some(candidate.to_string_lossy().into_owned()));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Retorna o nome da plataforma para o diretório vendored.
+    fn platform_name() -> &'static str {
+        match std::env::consts::OS {
+            "linux" => "linux",
+            "windows" => "win",
+            "macos" => "mac",
+            _ => "unknown",
+        }
+    }
+
+    /// Retorna o nome da arquitetura para o diretório vendored.
+    fn arch_name() -> &'static str {
+        match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            _ => std::env::consts::ARCH,
+        }
     }
 
     /// Implementação simples de `which` para encontrar executáveis no PATH.
     fn which(name: &str) -> Result<String> {
         if let Ok(path) = env::var("PATH") {
             for dir in path.split(':') {
-                let full = PathBuf::from(dir).join(name);
+                let full = Path::new(dir).join(name);
                 if full.is_file() {
                     return Ok(full.to_string_lossy().into_owned());
                 }
