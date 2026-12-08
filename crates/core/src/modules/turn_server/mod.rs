@@ -52,9 +52,9 @@ pub struct TurnServer {
 impl TurnServer {
     /// Sobe um coturn temporário para fornecer credenciais TURN durante a chamada.
     ///
-    /// Procura o binário `coturn` ou `turnserver` no PATH. Se não encontrar,
-    /// retorna um erro informativo.
-    pub async fn spawn() -> Result<Self> {
+    /// Procura o binário `coturn` ou `turnserver` no PATH ou nos recursos vendored.
+    /// Se não encontrar nenhum, retorna Ok(None) — TURN é opcional.
+    pub async fn spawn() -> Result<Option<Self>> {
         // Gera um segredo aleatório para HMAC-SHA1 (compatível com coturn).
         let mut secret_bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut secret_bytes);
@@ -64,7 +64,13 @@ impl TurnServer {
         let turn_url = format!("turn:0.0.0.0:{listen_port}?transport=udp");
 
         // Tenta encontrar o binário do coturn.
-        let binary = Self::find_coturn_binary()?;
+        let binary = match Self::find_coturn_binary()? {
+            Some(b) => b,
+            None => {
+                log::warn!("coturn não encontrado (vendored ou PATH). TURN desabilitado.");
+                return Ok(None);
+            }
+        };
 
         // Cria um diretório temporário para arquivos de configuração/pid.
         let temp_dir = env::temp_dir().join(format!("hydrargyum-coturn-{}", std::process::id()));
@@ -81,7 +87,7 @@ listening-port={listen_port}
 min-port=49152
 max-port=65535
 pidfile="{}"
-realm=hydrargyum
+realm=hydrargum
 verbose
 "#,
             pid_file.display()
@@ -111,7 +117,7 @@ verbose
             anyhow::bail!("o coturn encerrou imediatamente após a inicialização");
         }
 
-        Ok(Self {
+        Ok(Some(Self {
             child: Some(child),
             _temp_dir: Some(temp_dir),
             config: TurnServerConfig {
@@ -119,7 +125,7 @@ verbose
                 turn_secret: secret_bytes.to_vec(),
                 listen_addr: format!("0.0.0.0:{listen_port}"),
             },
-        })
+        }))
     }
 
     /// Encontra o binário do coturn.
@@ -128,57 +134,24 @@ verbose
     /// 1. Binário vendored nos recursos da aplicação (relativo ao executável)
     /// 2. Binário vendored no diretório de trabalho atual (desenvolvimento)
     /// 3. Binário no PATH do sistema
-    fn find_coturn_binary() -> Result<String> {
+    ///
+    /// Retorna Ok(None) se nenhum coturn for encontrado (TURN desabilitado).
+    fn find_coturn_binary() -> Result<Option<String>> {
         // 1. Tentar binário vendored nos recursos da aplicação
         if let Some(vendored) = Self::find_vendored_binary()? {
             log::info!("Usando coturn vendored: {}", vendored);
-            return Ok(vendored);
+            return Ok(Some(vendored));
         }
 
         // 2. Fallback para PATH do sistema
         for name in ["coturn", "turnserver"] {
             if let Ok(path) = Self::which(name) {
                 log::info!("Usando coturn do PATH: {}", path);
-                return Ok(path);
+                return Ok(Some(path));
             }
         }
 
-        // Coletar caminhos buscados para mensagem de erro
-        let mut searched_paths: Vec<String> = Vec::new();
-        let platform = Self::platform_name();
-        let arch = Self::arch_name();
-        let exe_name = if cfg!(target_os = "windows") {
-            "coturn.exe"
-        } else {
-            "coturn"
-        };
-
-        if let Ok(exe_path) = env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                searched_paths.push(format!("{}/resources/coturn/{}-{}/{}", exe_dir.display(), platform, arch, exe_name));
-                let mut current = exe_dir;
-                for _ in 0..5 {
-                    if let Some(parent) = current.parent() {
-                        searched_paths.push(format!("{}/crates/desktop/resources/coturn/{}-{}/{}", parent.display(), platform, arch, exe_name));
-                        searched_paths.push(format!("{}/resources/coturn/{}-{}/{}", parent.display(), platform, arch, exe_name));
-                        current = parent;
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-        if let Ok(cwd) = env::current_dir() {
-            searched_paths.push(format!("{}/crates/desktop/resources/coturn/{}-{}/{}", cwd.display(), platform, arch, exe_name));
-            searched_paths.push(format!("{}/resources/coturn/{}-{}/{}", cwd.display(), platform, arch, exe_name));
-        }
-
-        anyhow::bail!(
-            "coturn não encontrado. Verifique se os binários vendored estão em resources/coturn/ \
-             ou instale o coturn no sistema (ex: sudo apt install coturn). \
-             Caminhos buscados: {:?}",
-            searched_paths
-        )
+        Ok(None)
     }
 
     /// Procura o binário vendored do coturn nos recursos da aplicação.

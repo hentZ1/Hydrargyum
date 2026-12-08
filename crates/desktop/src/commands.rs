@@ -184,7 +184,7 @@ pub async fn create_call(
     // auxiliar convidados atrás de NATs restritivos. Não precisa de configuração.
     let mut turn_server: Option<TurnServer> = None;
     match TurnServer::spawn().await {
-        Ok(ts) => {
+        Ok(Some(ts)) => {
             turn_server = Some(ts);
             if let Some(ref ts) = turn_server {
                 log::info!(
@@ -192,6 +192,11 @@ pub async fn create_call(
                     ts.config().turn_url
                 );
             }
+        }
+        Ok(None) => {
+            // Sem TURN, a chamada ainda pode funcionar se a conexão direta P2P
+            // for possível. Apenas avisa no log.
+            log::warn!("coturn não encontrado (vendored ou PATH). TURN desabilitado.");
         }
         Err(error) => {
             // Sem TURN, a chamada ainda pode funcionar se a conexão direta P2P

@@ -16,14 +16,8 @@ jobs:
       matrix:
         include:
           - platform: ubuntu-22.04
-            coturn_platform: linux
-            coturn_arch: x64
           - platform: windows-latest
-            coturn_platform: win
-            coturn_arch: x64
           - platform: macos-latest
-            coturn_platform: mac
-            coturn_arch: arm64
 
     runs-on: ${{ matrix.platform }}
 
@@ -32,8 +26,7 @@ jobs:
         uses: actions/checkout@v4
 
       # ------------------------------------------------------------------
-      # 1. Instalar dependências do sistema (incluindo ferramentas para
-      #    compilar o coturn a partir do fonte)
+      # 1. Instalar dependências do sistema
       # ------------------------------------------------------------------
       - name: Instalar dependências do Linux
         if: matrix.platform == 'ubuntu-22.04'
@@ -47,27 +40,12 @@ jobs:
             libasound2-dev \
             libopus-dev \
             cmake \
-            pkg-config \
-            libssl-dev \
-            libevent-dev \
-            build-essential \
-            autoconf \
-            automake \
-            libtool
+            pkg-config
 
       - name: Instalar dependências do macOS
         if: matrix.platform == 'macos-latest'
         run: |
-          brew install autoconf automake libtool openssl@3 libevent pkg-config cmake
-
-      - name: Instalar dependências do Windows
-        if: matrix.platform == 'windows-latest'
-        shell: pwsh
-        run: |
-          # O windows-latest já inclui Visual Studio Build Tools
-          # O coturn precisa de MSYS2 para compilar via autotools
-          choco install msys2 --yes
-          echo "MSYS2 instalado para compilação do coturn no Windows"
+          brew install cmake pkg-config
 
       # ------------------------------------------------------------------
       # 2. Instalar ferramentas de construção
@@ -83,77 +61,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       # ------------------------------------------------------------------
-      # 3. Compilar coturn a partir do fonte para a plataforma alvo
-      #    (OPCIONAL - se falhar, o app funciona sem TURN)
-      # ------------------------------------------------------------------
-      - name: Compilar coturn vendored (Linux/macOS)
-        if: runner.os != 'Windows'
-        run: |
-          set +e
-          COTURN_VERSION="upstream/4.5.2"
-          TMP_DIR=$(mktemp -d)
-          cd "$TMP_DIR"
-          curl -fsSL "https://github.com/coturn/coturn/archive/refs/tags/${COTURN_VERSION}.tar.gz" -o coturn.tar.gz 2>/dev/null || echo "Falha ao baixar coturn"
-          if [ -f coturn.tar.gz ]; then
-            tar -xzf coturn.tar.gz
-            EXTRACTED_DIR=$(find "$TMP_DIR" -maxdepth 1 -type d -name "coturn-*" | head -1)
-            if [ -n "$EXTRACTED_DIR" ]; then
-              cd "$EXTRACTED_DIR"
-              ./configure --disable-shared --enable-static 2>/dev/null || echo "Falha no configure"
-              make -j$(nproc) 2>/dev/null || echo "Falha no make"
-              OUT_DIR="./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
-              mkdir -p "$OUT_DIR"
-              BIN=$(find . -name "coturn" -o -name "turnserver" -type f 2>/dev/null | head -1)
-              if [ -n "$BIN" ]; then
-                cp "$BIN" "$OUT_DIR/coturn"
-                chmod +x "$OUT_DIR/coturn"
-                echo "Coturn compilado com sucesso em: $OUT_DIR/coturn"
-              else
-                echo "AVISO: Binário do coturn não encontrado após compilação"
-              fi
-            else
-              echo "AVISO: Não foi encontrado diretório extraído do coturn"
-            fi
-          fi
-          cd /
-          rm -rf "$TMP_DIR"
-
-      - name: Compilar coturn vendored (Windows via MSYS2)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Continue"
-          $COTURN_VERSION = "upstream/4.5.2"
-          $TMP_DIR = "$env:TEMP/coturn-build"
-          New-Item -ItemType Directory -Force -Path $TMP_DIR | Out-Null
-          Set-Location $TMP_DIR
-          try {
-            Invoke-WebRequest -Uri "https://github.com/coturn/coturn/archive/refs/tags/${COTURN_VERSION}.tar.gz" -OutFile "coturn.tar.gz" -ErrorAction Stop
-            Expand-Archive -Path "coturn.tar.gz" -DestinationPath "$TMP_DIR"
-            $extractedDir = Get-ChildItem -Path "$TMP_DIR" -Filter "coturn-*" -Directory | Select-Object -First 1
-            if ($extractedDir) {
-              Set-Location $extractedDir.FullName
-              & "C:\msys64\usr\bin\bash.exe" -lc "./configure --disable-shared --enable-static" 2>$null
-              & "C:\msys64\usr\bin\bash.exe" -lc "make -j$(nproc)" 2>$null
-              $outDir = "./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
-              New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-              $src = Get-ChildItem -Path "." -Filter "turnserver.exe" -Recurse | Select-Object -First 1
-              if (-not $src) { $src = Get-ChildItem -Path "." -Filter "coturn.exe" -Recurse | Select-Object -First 1 }
-              if ($src) {
-                Copy-Item -Path $src.FullName -Destination "$outDir/coturn.exe" -Force
-                echo "Coturn compilado com sucesso em: $outDir/coturn.exe"
-              } else {
-                Write-Host "AVISO: Binário do coturn não encontrado após compilação"
-              }
-            }
-          } catch {
-            Write-Host "AVISO: Falha ao baixar ou compilar coturn: $($_.Exception.Message)"
-          }
-          Set-Location "/"
-          Remove-Item -Path $TMP_DIR -Recurse -Force -ErrorAction SilentlyContinue
-
-      # ------------------------------------------------------------------
-      # 4. Cache do Cargo (depois de instalar dependências)
+      # 3. Cache do Cargo
       # ------------------------------------------------------------------
       - name: Cache do Cargo
         uses: swatinem/rust-cache@v2
@@ -161,14 +69,14 @@ jobs:
           workspaces: "./crates/desktop -> target"
 
       # ------------------------------------------------------------------
-      # 5. Instalar dependências do frontend
+      # 4. Instalar dependências do frontend
       # ------------------------------------------------------------------
       - name: Instalar dependências do frontend
         run: npm ci
         working-directory: ./crates/desktop
 
       # ------------------------------------------------------------------
-      # 6. Build e release do aplicativo Tauri
+      # 5. Build e release do aplicativo Tauri
       # ------------------------------------------------------------------
       - name: Build e release
         uses: tauri-apps/tauri-action@v0
