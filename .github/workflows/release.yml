@@ -68,12 +68,22 @@ jobs:
           cd "$TMP_DIR"
           curl -fsSL "https://github.com/coturn/coturn/archive/refs/tags/${COTURN_VERSION}.tar.gz" -o coturn.tar.gz
           tar -xzf coturn.tar.gz
-          cd "coturn-${COTURN_VERSION}"
+          EXTRACTED_DIR=$(find "$TMP_DIR" -maxdepth 1 -type d -name "coturn-*" | head -1)
+          if [ -z "$EXTRACTED_DIR" ]; then
+            echo "ERRO: Não foi encontrado diretório extraído do coturn"
+            exit 1
+          fi
+          cd "$EXTRACTED_DIR"
           ./configure
           make -j$(nproc)
           OUT_DIR="./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
           mkdir -p "$OUT_DIR"
-          cp "examples/coturn" "$OUT_DIR/coturn" 2>/dev/null || cp "examples/turnserver" "$OUT_DIR/coturn" 2>/dev/null || cp "turnserver" "$OUT_DIR/coturn"
+          BIN=$(find . -name "coturn" -o -name "turnserver" -type f 2>/dev/null | head -1)
+          if [ -z "$BIN" ]; then
+            echo "ERRO: Não foi encontrado binário do coturn após a compilação"
+            exit 1
+          fi
+          cp "$BIN" "$OUT_DIR/coturn"
           chmod +x "$OUT_DIR/coturn"
           cd /
           rm -rf "$TMP_DIR"
@@ -91,15 +101,18 @@ jobs:
           Set-Location $TMP_DIR
           Invoke-WebRequest -Uri "https://github.com/coturn/coturn/archive/refs/tags/${COTURN_VERSION}.tar.gz" -OutFile "coturn.tar.gz"
           Expand-Archive -Path "coturn.tar.gz" -DestinationPath "$TMP_DIR"
-          Set-Location "coturn-${COTURN_VERSION}"
+          $extractedDir = Get-ChildItem -Path "$TMP_DIR" -Filter "coturn-*" -Directory | Select-Object -First 1
+          if (-not $extractedDir) { throw "Não foi encontrado diretório extraído do coturn" }
+          Set-Location $extractedDir.FullName
           # Windows precisa de Visual Studio Build Tools (já incluídos no windows-latest)
           ./configure
           make -j$(nproc)
           $outDir = "./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           $src = Get-ChildItem -Path "." -Filter "turnserver.exe" -Recurse | Select-Object -First 1
-          if ($src) { Copy-Item -Path $src.FullName -Destination "$outDir/coturn.exe" -Force }
-          else { throw "Não foi encontrado binário turnserver.exe após a compilação" }
+          if (-not $src) { $src = Get-ChildItem -Path "." -Filter "coturn.exe" -Recurse | Select-Object -First 1 }
+          if (-not $src) { throw "Não foi encontrado binário do coturn após a compilação" }
+          Copy-Item -Path $src.FullName -Destination "$outDir/coturn.exe" -Force
           Set-Location "/"
           Remove-Item -Path $TMP_DIR -Recurse -Force
           echo "Coturn compilado em: $outDir/coturn.exe"
