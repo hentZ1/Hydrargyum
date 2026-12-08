@@ -201,36 +201,29 @@ verbose
             "coturn"
         };
 
-        // Candidatos de diretório base para procurar recursos
-        let mut base_dirs: Vec<PathBuf> = Vec::new();
+        let mut candidates: Vec<PathBuf> = Vec::new();
 
-        // 1. Relativo ao executável atual
-        if let Ok(exe_path) = env::current_exe() {
+        // Obter caminhos do executável de múltiplas fontes
+        let exe_candidates: Vec<PathBuf> = if let Ok(exe_path) = env::current_exe() {
+            vec![exe_path]
+        } else if let Some(arg0) = std::env::args().next() {
+            vec![PathBuf::from(arg0)]
+        } else {
+            Vec::new()
+        };
+
+        // Adicionar diretórios relativos a cada caminho de executável
+        for exe_path in &exe_candidates {
             if let Some(exe_dir) = exe_path.parent() {
-                // No macOS, o executável está dentro do .app bundle
-                #[cfg(target_os = "macos")]
-                {
-                    if let Some(contents_dir) = exe_dir.parent() {
-                        if let Some(app_dir) = contents_dir.parent() {
-                            if app_dir.file_name().and_then(|n| n.to_str()) == Some("MacOS") {
-                                if let Some(resources) = app_dir.parent() {
-                                    base_dirs.push(resources.join("Resources"));
-                                }
-                            }
-                        }
-                    }
-                }
+                // resources ao lado do executável
+                candidates.push(exe_dir.join("resources"));
 
-                // Diretório resources ao lado do executável
-                base_dirs.push(exe_dir.join("resources"));
-
-                // Subindo diretórios a partir do executável para encontrar
-                // a raiz do projeto (útil em desenvolvimento)
+                // Subindo diretórios para encontrar raiz do projeto
                 let mut current = exe_dir;
-                for _ in 0..5 {
+                for _ in 0..6 {
                     if let Some(parent) = current.parent() {
-                        base_dirs.push(parent.join("crates/desktop/resources/coturn"));
-                        base_dirs.push(parent.join("resources/coturn"));
+                        candidates.push(parent.join("crates/desktop/resources/coturn"));
+                        candidates.push(parent.join("resources/coturn"));
                         current = parent;
                     } else {
                         break;
@@ -239,46 +232,42 @@ verbose
             }
         }
 
-        // 2. Diretório de trabalho atual (para desenvolvimento)
+        // Diretório de trabalho atual (desenvolvimento)
         if let Ok(cwd) = env::current_dir() {
-            base_dirs.push(cwd.join("crates/desktop/resources/coturn"));
-            base_dirs.push(cwd.join("resources/coturn"));
+            candidates.push(cwd.join("crates/desktop/resources/coturn"));
+            candidates.push(cwd.join("resources/coturn"));
         }
 
-        // Log de debug: mostrar todos os caminhos que serão testados
-        for base in &base_dirs {
+        // Remover duplicatas e ordenar
+        candidates.sort();
+        candidates.dedup();
+
+        // Log de contexto
+        log::debug!("Busca de coturn vendored: platform={} arch={} exe_name={}", platform, arch, exe_name);
+        if let Ok(cwd) = env::current_dir() {
+            log::debug!("  cwd: {}", cwd.display());
+        }
+
+        // Procurar em cada candidato usando File::open (mais robusto que metadata)
+        for base in &candidates {
             let candidate = base
                 .join("coturn")
                 .join(format!("{platform}-{arch}"))
                 .join(&exe_name);
-            log::debug!("Procurando coturn vendored em: {}", candidate.display());
-        }
 
-        // Procurar em cada diretório base
-        for base in &base_dirs {
-            let candidate = base
-                .join("coturn")
-                .join(format!("{platform}-{arch}"))
-                .join(&exe_name);
-            // Usar metadata() em vez de is_file() para ser mais robusto
-            // com diferentes tipos de arquivo (binário, script, symlink)
-            match std::fs::metadata(&candidate) {
-                Ok(metadata) if metadata.is_file() => {
+            match std::fs::File::open(&candidate) {
+                Ok(_file) => {
                     log::info!("Coturn vendored encontrado em: {}", candidate.display());
                     return Ok(Some(candidate.to_string_lossy().into_owned()));
                 }
-                Ok(_) => {
-                    log::debug!("Caminho existe mas não é um arquivo regular: {}", candidate.display());
-                }
-                Err(_) => {
-                    log::debug!("Caminho não encontrado: {}", candidate.display());
+                Err(e) => {
+                    log::debug!("  Não acessível: {} (erro: {})", candidate.display(), e);
                 }
             }
         }
 
         log::warn!(
-            "Coturn vendored não encontrado para plataforma {}-{}. \
-             Caminhos buscados acima. Fallback para PATH do sistema.",
+            "Coturn vendored não encontrado para plataforma {}-{}. Fallback para PATH do sistema.",
             platform, arch
         );
         Ok(None)
