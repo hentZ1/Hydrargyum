@@ -31,6 +31,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # ------------------------------------------------------------------
+      # 1. Instalar dependências do sistema (incluindo ferramentas para
+      #    compilar o coturn a partir do fonte)
+      # ------------------------------------------------------------------
       - name: Instalar dependências do Linux
         if: matrix.platform == 'ubuntu-22.04'
         run: |
@@ -46,8 +50,28 @@ jobs:
             pkg-config \
             libssl-dev \
             libevent-dev \
-            build-essential
+            build-essential \
+            autoconf \
+            automake \
+            libtool
 
+      - name: Instalar dependências do macOS
+        if: matrix.platform == 'macos-latest'
+        run: |
+          brew install autoconf automake libtool openssl@3 libevent pkg-config cmake
+
+      - name: Instalar dependências do Windows
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          # O windows-latest já inclui Visual Studio Build Tools
+          # O coturn precisa de MSYS2 para compilar via autotools
+          choco install msys2 --yes
+          echo "MSYS2 instalado para compilação do coturn no Windows"
+
+      # ------------------------------------------------------------------
+      # 2. Instalar ferramentas de construção
+      # ------------------------------------------------------------------
       - name: Instalar Node
         uses: actions/setup-node@v4
         with:
@@ -58,7 +82,9 @@ jobs:
       - name: Instalar Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
-      # Compilar coturn a partir do fonte para a plataforma alvo
+      # ------------------------------------------------------------------
+      # 3. Compilar coturn a partir do fonte para a plataforma alvo
+      # ------------------------------------------------------------------
       - name: Compilar coturn vendored (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
@@ -74,7 +100,7 @@ jobs:
             exit 1
           fi
           cd "$EXTRACTED_DIR"
-          ./configure
+          ./configure --disable-shared --enable-static
           make -j$(nproc)
           OUT_DIR="./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
           mkdir -p "$OUT_DIR"
@@ -89,8 +115,7 @@ jobs:
           rm -rf "$TMP_DIR"
           echo "Coturn compilado em: $OUT_DIR/coturn"
 
-      # Compilar coturn vendored (Windows)
-      - name: Compilar coturn vendored (Windows)
+      - name: Compilar coturn vendored (Windows via MSYS2)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -104,9 +129,9 @@ jobs:
           $extractedDir = Get-ChildItem -Path "$TMP_DIR" -Filter "coturn-*" -Directory | Select-Object -First 1
           if (-not $extractedDir) { throw "Não foi encontrado diretório extraído do coturn" }
           Set-Location $extractedDir.FullName
-          # Windows precisa de Visual Studio Build Tools (já incluídos no windows-latest)
-          ./configure
-          make -j$(nproc)
+          # Compilar via MSYS2 (autotools no Windows)
+          & "C:\msys64\usr\bin\bash.exe" -lc "./configure --disable-shared --enable-static"
+          & "C:\msys64\usr\bin\bash.exe" -lc "make -j$(nproc)"
           $outDir = "./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           $src = Get-ChildItem -Path "." -Filter "turnserver.exe" -Recurse | Select-Object -First 1
@@ -117,16 +142,24 @@ jobs:
           Remove-Item -Path $TMP_DIR -Recurse -Force
           echo "Coturn compilado em: $outDir/coturn.exe"
 
-      # Cache do Cargo
+      # ------------------------------------------------------------------
+      # 4. Cache do Cargo (depois de instalar dependências)
+      # ------------------------------------------------------------------
       - name: Cache do Cargo
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./crates/desktop -> target"
 
+      # ------------------------------------------------------------------
+      # 5. Instalar dependências do frontend
+      # ------------------------------------------------------------------
       - name: Instalar dependências do frontend
         run: npm ci
         working-directory: ./crates/desktop
 
+      # ------------------------------------------------------------------
+      # 6. Build e release do aplicativo Tauri
+      # ------------------------------------------------------------------
       - name: Build e release
         uses: tauri-apps/tauri-action@v0
         env:
