@@ -36,6 +36,8 @@ pub struct MeshTransport {
     creating: Mutex<HashSet<PeerId>>,
 }
 
+const MAX_SEEN_CANDIDATES_PER_PEER: usize = 64;
+
 impl MeshTransport {
     pub fn new(
         local_peer_id: PeerId,
@@ -308,12 +310,18 @@ impl MeshTransport {
 
     async fn mark_candidate_seen(&self, peer_id: PeerId, candidate: &RTCIceCandidateInit) -> bool {
         let fingerprint = candidate_fingerprint(candidate);
-        self.seen_candidates
-            .lock()
-            .await
-            .entry(peer_id)
-            .or_default()
-            .insert(fingerprint)
+        let mut seen = self.seen_candidates.lock().await;
+        let entry = seen.entry(peer_id).or_default();
+        // Limite o número de impressões digitais armazenadas por peer para
+        // evitar crescimento ilimitado de memória.
+        if entry.len() >= MAX_SEEN_CANDIDATES_PER_PEER {
+            // Remove a metade mais antiga (aproximação simples).
+            let keys: Vec<String> = entry.iter().cloned().collect();
+            for key in keys.iter().take(MAX_SEEN_CANDIDATES_PER_PEER / 2) {
+                entry.remove(key);
+            }
+        }
+        entry.insert(fingerprint)
     }
 
     async fn queue_candidate(&self, peer_id: PeerId, candidate: RTCIceCandidateInit) {

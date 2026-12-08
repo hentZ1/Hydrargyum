@@ -56,7 +56,7 @@ impl Default for TransportConfig {
                 ..Default::default()
             }],
             udp_bind: "0.0.0.0:0".to_owned(),
-            heartbeat_interval: Duration::from_secs(1),
+            heartbeat_interval: Duration::from_secs(2),
             // A especificação exige timeout estritamente maior que 3000 ms.
             peer_timeout: Duration::from_millis(3_500),
             max_participants: MAX_PARTICIPANTS,

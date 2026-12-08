@@ -4,8 +4,8 @@ use crate::modules::audio_io::{error::AudioError, ring_buff::AudioConsumer};
 use crate::modules::audio_types::{FRAME_SIZE, SAMPLE_RATE};
 
 const MAX_PACKET: usize = 4000;
-const WARMUP_SAMPLES: usize = SAMPLE_RATE as usize;
-const READ_CHUNK: usize = 1024;
+const WARMUP_SAMPLES: usize = (SAMPLE_RATE as usize / 100) * 10; // 10ms
+const READ_CHUNK: usize = 480; // 10ms
 
 pub struct AudioEncoder {
     encoder: Encoder,

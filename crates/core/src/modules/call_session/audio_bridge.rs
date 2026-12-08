@@ -21,10 +21,10 @@ use crate::modules::audio_io::ring_buff::{AudioConsumer, AudioProducer, ring_buf
 use crate::modules::audio_io::stream::{input_stream_builder, output_stream_builder};
 use crate::modules::audio_types::SAMPLE_RATE;
 
-const INPUT_RING_SAMPLES: usize = SAMPLE_RATE as usize;
-const OUTPUT_RING_SAMPLES: usize = SAMPLE_RATE as usize;
+const INPUT_RING_SAMPLES: usize = (SAMPLE_RATE as usize / 100) * 10; // 10ms
+const OUTPUT_RING_SAMPLES: usize = (SAMPLE_RATE as usize / 100) * 10; // 10ms
 const ENCODER_INTERVAL: Duration = Duration::from_millis(10);
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum AudioBridgeError {

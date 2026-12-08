@@ -34,16 +34,16 @@ pub use audio_bridge::AudioBridge;
 pub use host::{Liveness, elect_oldest};
 pub use membership::{Admission, Membership, RosterDiff};
 
-const SWEEP_INTERVAL: Duration = Duration::from_millis(250);
+const SWEEP_INTERVAL: Duration = Duration::from_millis(500);
 const JOIN_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const CLAIM_RETRY_INTERVAL: Duration = Duration::from_secs(2);
-const SHUTDOWN_FLUSH: Duration = Duration::from_millis(150);
-const MAX_PENDING_SIGNALS: usize = 64;
+const SHUTDOWN_FLUSH: Duration = Duration::from_millis(100);
+const MAX_PENDING_SIGNALS: usize = 32;
 
 /// Timeout para a conexão ICE ser estabelecida com um peer.
 /// Se excedido sem que a conexão fique `Connected`, a chamada para esse peer
 /// falha com `TransportError::IceTimeout`.
-const ICE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(8);
+const ICE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Endereço local usado pelo host para falar com seu próprio Rendezvous.
 /// Um bind em `0.0.0.0`/`[::]` não é um destino conectável nem uma URL válida;

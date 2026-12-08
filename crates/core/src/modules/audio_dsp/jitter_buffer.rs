@@ -16,11 +16,11 @@ use crate::modules::audio_types::{FRAME_MS, OPUS_PAYLOAD_TYPE, SAMPLE_RATE};
 
 pub const OUT_FRAME_SAMPLES: usize = (SAMPLE_RATE / 100) as usize;
 
-const TARGET_FILL_MS: usize = 40;
+const TARGET_FILL_MS: usize = 20;
 const TARGET_FILL_SAMPLES: usize = (SAMPLE_RATE as usize / 1000) * TARGET_FILL_MS;
-const MAX_DELAY_MS: u32 = 250;
-const COMMAND_QUEUE_CAPACITY: usize = 64;
-const IDLE_SLEEP: Duration = Duration::from_millis(2);
+const MAX_DELAY_MS: u32 = 150;
+const COMMAND_QUEUE_CAPACITY: usize = 32;
+const IDLE_SLEEP: Duration = Duration::from_millis(5);
 const MAX_OPUS_FRAME_MS: usize = 120;
 const MAX_OPUS_FRAME_SAMPLES: usize = (SAMPLE_RATE as usize * MAX_OPUS_FRAME_MS) / 1000;
 

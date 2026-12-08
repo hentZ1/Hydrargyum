@@ -39,8 +39,12 @@ struct SharedState {
     control_ready: AtomicBool,
     /// Snapshot local usado como fallback quando a coleta termina. O envio
     /// normal continua sendo trickle ICE (um evento por candidato).
+    /// Limitado para evitar crescimento ilimitado de memória.
     gathered_candidates: Mutex<Vec<RTCIceCandidateInit>>,
 }
+
+const MAX_GATHERED_CANDIDATES: usize = 32;
+const MAX_PENDING_CANDIDATES: usize = 32;
 
 /// Uma conexão WebRTC direta com outro participante.
 pub struct PeerLink {
@@ -290,7 +294,16 @@ impl PeerLink {
         // Sempre enfileira: a aplicação acontece sob `negotiation_lock`, depois
         // que a descrição remota da geração correspondente foi instalada.
         let _guard = self.negotiation_lock.lock().await;
-        self.pending_candidates.lock().await.push(candidate);
+        {
+            let mut pending = self.pending_candidates.lock().await;
+            // Limita o número de candidatos pendentes para evitar crescimento
+            // ilimitado de memória.
+            if pending.len() >= MAX_PENDING_CANDIDATES {
+                let drain_len = pending.len() - MAX_PENDING_CANDIDATES + 1;
+                pending.drain(..drain_len);
+            }
+            pending.push(candidate);
+        }
         self.drain_pending_candidates().await;
         Ok(())
     }
@@ -428,15 +441,23 @@ impl PeerConnectionEventHandler for TransportHandler {
 
         match event.candidate.to_json() {
             Ok(candidate) => {
-                self.shared
-                    .gathered_candidates
-                    .lock()
-                    .await
-                    .push(candidate.clone());
-                let _ = self.event_tx.send(TransportEvent::LocalIceCandidate {
-                    peer_id: self.peer_id,
-                    candidate,
-                });
+                let should_send = {
+                    let mut gathered = self.shared.gathered_candidates.lock().await;
+                    gathered.push(candidate.clone());
+                    // Limita o número de candidatos armazenados para evitar
+                    // crescimento ilimitado de memória.
+                    if gathered.len() > MAX_GATHERED_CANDIDATES {
+                        let drain_len = gathered.len() - MAX_GATHERED_CANDIDATES;
+                        gathered.drain(..drain_len);
+                    }
+                    true
+                };
+                if should_send {
+                    let _ = self.event_tx.send(TransportEvent::LocalIceCandidate {
+                        peer_id: self.peer_id,
+                        candidate,
+                    });
+                }
             }
             Err(error) => {
                 log::warn!(
