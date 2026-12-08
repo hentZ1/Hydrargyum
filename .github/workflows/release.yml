@@ -43,7 +43,10 @@ jobs:
             libasound2-dev \
             libopus-dev \
             cmake \
-            pkg-config
+            pkg-config \
+            libssl-dev \
+            libevent-dev \
+            build-essential
 
       - name: Instalar Node
         uses: actions/setup-node@v4
@@ -55,29 +58,51 @@ jobs:
       - name: Instalar Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
-      # Baixar binário vendored do coturn para a plataforma alvo
-      - name: Baixar coturn vendored (Linux/macOS)
+      # Compilar coturn a partir do fonte para a plataforma alvo
+      - name: Compilar coturn vendored (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
-          chmod +x .github/scripts/download-coturn.sh
-          .github/scripts/download-coturn.sh "${{ matrix.coturn_platform }}" "${{ matrix.coturn_arch }}" "./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
+          set -e
+          COTURN_VERSION="upstream/4.5.2"
+          TMP_DIR=$(mktemp -d)
+          cd "$TMP_DIR"
+          curl -fsSL "https://github.com/coturn/coturn/archive/refs/tags/${COTURN_VERSION}.tar.gz" -o coturn.tar.gz
+          tar -xzf coturn.tar.gz
+          cd "coturn-${COTURN_VERSION}"
+          ./configure
+          make -j$(nproc)
+          OUT_DIR="./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
+          mkdir -p "$OUT_DIR"
+          cp "examples/coturn" "$OUT_DIR/coturn" 2>/dev/null || cp "examples/turnserver" "$OUT_DIR/coturn" 2>/dev/null || cp "turnserver" "$OUT_DIR/coturn"
+          chmod +x "$OUT_DIR/coturn"
+          cd /
+          rm -rf "$TMP_DIR"
+          echo "Coturn compilado em: $OUT_DIR/coturn"
 
-      - name: Baixar coturn vendored (Windows)
+      # Compilar coturn vendored (Windows)
+      - name: Compilar coturn vendored (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $url = switch ("${{ matrix.coturn_platform }}") {
-            "win" { "https://github.com/coturn/coturn/releases/download/4.5.1.7/coturn-4.5.1.7-windows-x86_64.zip" }
-            default { throw "Plataforma não suportada para Windows: ${{ matrix.coturn_platform }}" }
-          }
+          $ErrorActionPreference = "Stop"
+          $COTURN_VERSION = "upstream/4.5.2"
+          $TMP_DIR = "$env:TEMP/coturn-build"
+          New-Item -ItemType Directory -Force -Path $TMP_DIR | Out-Null
+          Set-Location $TMP_DIR
+          Invoke-WebRequest -Uri "https://github.com/coturn/coturn/archive/refs/tags/${COTURN_VERSION}.tar.gz" -OutFile "coturn.tar.gz"
+          Expand-Archive -Path "coturn.tar.gz" -DestinationPath "$TMP_DIR"
+          Set-Location "coturn-${COTURN_VERSION}"
+          # Windows precisa de Visual Studio Build Tools (já incluídos no windows-latest)
+          ./configure
+          make -j$(nproc)
           $outDir = "./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $zipPath = "$env:TEMP/coturn.zip"
-          Invoke-WebRequest -Uri $url -OutFile $zipPath
-          Expand-Archive -Path $zipPath -DestinationPath $env:TEMP/coturn-extract
-          Get-ChildItem -Path $env:TEMP/coturn-extract -Filter "*.exe" -Recurse | ForEach-Object { Copy-Item -Path $_.FullName -Destination "$outDir/coturn.exe" -Force }
-          Remove-Item -Path $zipPath -Force
-          Remove-Item -Path $env:TEMP/coturn-extract -Recurse -Force
+          $src = Get-ChildItem -Path "." -Filter "turnserver.exe" -Recurse | Select-Object -First 1
+          if ($src) { Copy-Item -Path $src.FullName -Destination "$outDir/coturn.exe" -Force }
+          else { throw "Não foi encontrado binário turnserver.exe após a compilação" }
+          Set-Location "/"
+          Remove-Item -Path $TMP_DIR -Recurse -Force
+          echo "Coturn compilado em: $outDir/coturn.exe"
 
       # Cache do Cargo
       - name: Cache do Cargo
