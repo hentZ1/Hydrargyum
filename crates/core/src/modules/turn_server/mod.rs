@@ -143,9 +143,41 @@ verbose
             }
         }
 
+        // Coletar caminhos buscados para mensagem de erro
+        let mut searched_paths: Vec<String> = Vec::new();
+        let platform = Self::platform_name();
+        let arch = Self::arch_name();
+        let exe_name = if cfg!(target_os = "windows") {
+            "coturn.exe"
+        } else {
+            "coturn"
+        };
+
+        if let Ok(exe_path) = env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                searched_paths.push(format!("{}/resources/coturn/{}-{}/{}", exe_dir.display(), platform, arch, exe_name));
+                let mut current = exe_dir;
+                for _ in 0..5 {
+                    if let Some(parent) = current.parent() {
+                        searched_paths.push(format!("{}/crates/desktop/resources/coturn/{}-{}/{}", parent.display(), platform, arch, exe_name));
+                        searched_paths.push(format!("{}/resources/coturn/{}-{}/{}", parent.display(), platform, arch, exe_name));
+                        current = parent;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(cwd) = env::current_dir() {
+            searched_paths.push(format!("{}/crates/desktop/resources/coturn/{}-{}/{}", cwd.display(), platform, arch, exe_name));
+            searched_paths.push(format!("{}/resources/coturn/{}-{}/{}", cwd.display(), platform, arch, exe_name));
+        }
+
         anyhow::bail!(
-            "coturn não encontrado. Verifique se os binários vendored estão em \
-             resources/coturn/ ou instale o coturn no sistema (ex: sudo apt install coturn)"
+            "coturn não encontrado. Verifique se os binários vendored estão em resources/coturn/ \
+             ou instale o coturn no sistema (ex: sudo apt install coturn). \
+             Caminhos buscados: {:?}",
+            searched_paths
         )
     }
 
@@ -155,6 +187,11 @@ verbose
     /// resources/coturn/<plataforma>-<arquitetura>/coturn[.exe]
     ///
     /// No Tauri, os recursos ficam relativos ao executável da aplicação.
+    ///
+    /// A ordem de busca é:
+    /// 1. Relativo ao executável atual (exe_dir/resources/coturn/...)
+    /// 2. Subindo diretórios a partir do executável para encontrar a raiz do projeto
+    /// 3. Relativo ao diretório de trabalho atual (cwd)
     fn find_vendored_binary() -> Result<Option<String>> {
         let platform = Self::platform_name();
         let arch = Self::arch_name();
@@ -167,11 +204,10 @@ verbose
         // Candidatos de diretório base para procurar recursos
         let mut base_dirs: Vec<PathBuf> = Vec::new();
 
-        // Diretório do executável atual
+        // 1. Relativo ao executável atual
         if let Ok(exe_path) = env::current_exe() {
             if let Some(exe_dir) = exe_path.parent() {
-                // No macOS, o executável está dentro do .app bundle:
-                // MyApp.app/Contents/MacOS/MyApp -> Recursos em MyApp.app/Contents/Resources/
+                // No macOS, o executável está dentro do .app bundle
                 #[cfg(target_os = "macos")]
                 {
                     if let Some(contents_dir) = exe_dir.parent() {
@@ -184,14 +220,38 @@ verbose
                         }
                     }
                 }
+
+                // Diretório resources ao lado do executável
                 base_dirs.push(exe_dir.join("resources"));
+
+                // Subindo diretórios a partir do executável para encontrar
+                // a raiz do projeto (útil em desenvolvimento)
+                let mut current = exe_dir;
+                for _ in 0..5 {
+                    if let Some(parent) = current.parent() {
+                        base_dirs.push(parent.join("crates/desktop/resources/coturn"));
+                        base_dirs.push(parent.join("resources/coturn"));
+                        current = parent;
+                    } else {
+                        break;
+                    }
+                }
             }
         }
 
-        // Diretório de trabalho atual (para desenvolvimento)
+        // 2. Diretório de trabalho atual (para desenvolvimento)
         if let Ok(cwd) = env::current_dir() {
             base_dirs.push(cwd.join("crates/desktop/resources/coturn"));
             base_dirs.push(cwd.join("resources/coturn"));
+        }
+
+        // Log de debug: mostrar todos os caminhos que serão testados
+        for base in &base_dirs {
+            let candidate = base
+                .join("coturn")
+                .join(format!("{platform}-{arch}"))
+                .join(&exe_name);
+            log::debug!("Procurando coturn vendored em: {}", candidate.display());
         }
 
         // Procurar em cada diretório base
@@ -199,12 +259,18 @@ verbose
             let candidate = base
                 .join("coturn")
                 .join(format!("{platform}-{arch}"))
-                .join(exe_name);
+                .join(&exe_name);
             if candidate.is_file() {
+                log::info!("Coturn vendored encontrado em: {}", candidate.display());
                 return Ok(Some(candidate.to_string_lossy().into_owned()));
             }
         }
 
+        log::warn!(
+            "Coturn vendored não encontrado para plataforma {}-{}. \
+             Caminhos buscados acima. Fallback para PATH do sistema.",
+            platform, arch
+        );
         Ok(None)
     }
 

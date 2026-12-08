@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Mock do coturn para desenvolvimento e teste.
+# Em produção, este arquivo é substituído pelo binário real baixado pelo workflow.
+#
+# Este mock:
+# 1. Aceita argumentos de linha de comando (ignora a maioria)
+# 2. Fica rodando até receber SIGTERM/SIGINT
+# 3. Escreve um arquivo PID para que o teste possa verificar se está vivo
+
+PID_FILE="${TMPDIR:-/tmp}/hydrargyum-coturn-mock.pid"
+echo $$ > "$PID_FILE"
+
+# Limpa o PID file ao sair
+trap 'rm -f "$PID_FILE"; exit 0' TERM INT
+
+# Aguarda indefinidamente (simula o coturn rodando)
+while true; do
+    sleep 3600 &
+    wait $!
+done
