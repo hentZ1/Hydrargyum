@@ -260,9 +260,19 @@ verbose
                 .join("coturn")
                 .join(format!("{platform}-{arch}"))
                 .join(&exe_name);
-            if candidate.is_file() {
-                log::info!("Coturn vendored encontrado em: {}", candidate.display());
-                return Ok(Some(candidate.to_string_lossy().into_owned()));
+            // Usar metadata() em vez de is_file() para ser mais robusto
+            // com diferentes tipos de arquivo (binário, script, symlink)
+            match std::fs::metadata(&candidate) {
+                Ok(metadata) if metadata.is_file() => {
+                    log::info!("Coturn vendored encontrado em: {}", candidate.display());
+                    return Ok(Some(candidate.to_string_lossy().into_owned()));
+                }
+                Ok(_) => {
+                    log::debug!("Caminho existe mas não é um arquivo regular: {}", candidate.display());
+                }
+                Err(_) => {
+                    log::debug!("Caminho não encontrado: {}", candidate.display());
+                }
             }
         }
 
