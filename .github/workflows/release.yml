@@ -31,7 +31,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-
       - name: Instalar dependências do Linux
         if: matrix.platform == 'ubuntu-22.04'
         run: |
@@ -57,13 +56,28 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       # Baixar binário vendored do coturn para a plataforma alvo
-      - name: Baixar coturn vendored
+      - name: Baixar coturn vendored (Linux/macOS)
+        if: runner.os != 'Windows'
         run: |
           chmod +x .github/scripts/download-coturn.sh
-          .github/scripts/download-coturn.sh \
-            ${{ matrix.coturn_platform }} \
-            ${{ matrix.coturn_arch }} \
-            ./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}
+          .github/scripts/download-coturn.sh "${{ matrix.coturn_platform }}" "${{ matrix.coturn_arch }}" "./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
+
+      - name: Baixar coturn vendored (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $url = switch ("${{ matrix.coturn_platform }}") {
+            "win" { "https://github.com/coturn/coturn/releases/download/4.5.1.7/coturn-4.5.1.7-windows-x86_64.zip" }
+            default { throw "Plataforma não suportada para Windows: ${{ matrix.coturn_platform }}" }
+          }
+          $outDir = "./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipPath = "$env:TEMP/coturn.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $env:TEMP/coturn-extract
+          Get-ChildItem -Path $env:TEMP/coturn-extract -Filter "*.exe" -Recurse | ForEach-Object { Copy-Item -Path $_.FullName -Destination "$outDir/coturn.exe" -Force }
+          Remove-Item -Path $zipPath -Force
+          Remove-Item -Path $env:TEMP/coturn-extract -Recurse -Force
 
       # Cache do Cargo
       - name: Cache do Cargo
