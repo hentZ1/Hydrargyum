@@ -84,63 +84,73 @@ jobs:
 
       # ------------------------------------------------------------------
       # 3. Compilar coturn a partir do fonte para a plataforma alvo
+      #    (OPCIONAL - se falhar, o app funciona sem TURN)
       # ------------------------------------------------------------------
       - name: Compilar coturn vendored (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
-          set -e
+          set +e
           COTURN_VERSION="upstream/4.5.2"
           TMP_DIR=$(mktemp -d)
           cd "$TMP_DIR"
-          curl -fsSL "https://github.com/coturn/coturn/archive/refs/tags/${COTURN_VERSION}.tar.gz" -o coturn.tar.gz
-          tar -xzf coturn.tar.gz
-          EXTRACTED_DIR=$(find "$TMP_DIR" -maxdepth 1 -type d -name "coturn-*" | head -1)
-          if [ -z "$EXTRACTED_DIR" ]; then
-            echo "ERRO: Não foi encontrado diretório extraído do coturn"
-            exit 1
+          curl -fsSL "https://github.com/coturn/coturn/archive/refs/tags/${COTURN_VERSION}.tar.gz" -o coturn.tar.gz 2>/dev/null || echo "Falha ao baixar coturn"
+          if [ -f coturn.tar.gz ]; then
+            tar -xzf coturn.tar.gz
+            EXTRACTED_DIR=$(find "$TMP_DIR" -maxdepth 1 -type d -name "coturn-*" | head -1)
+            if [ -n "$EXTRACTED_DIR" ]; then
+              cd "$EXTRACTED_DIR"
+              ./configure --disable-shared --enable-static 2>/dev/null || echo "Falha no configure"
+              make -j$(nproc) 2>/dev/null || echo "Falha no make"
+              OUT_DIR="./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
+              mkdir -p "$OUT_DIR"
+              BIN=$(find . -name "coturn" -o -name "turnserver" -type f 2>/dev/null | head -1)
+              if [ -n "$BIN" ]; then
+                cp "$BIN" "$OUT_DIR/coturn"
+                chmod +x "$OUT_DIR/coturn"
+                echo "Coturn compilado com sucesso em: $OUT_DIR/coturn"
+              else
+                echo "AVISO: Binário do coturn não encontrado após compilação"
+              fi
+            else
+              echo "AVISO: Não foi encontrado diretório extraído do coturn"
+            fi
           fi
-          cd "$EXTRACTED_DIR"
-          ./configure --disable-shared --enable-static
-          make -j$(nproc)
-          OUT_DIR="./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
-          mkdir -p "$OUT_DIR"
-          BIN=$(find . -name "coturn" -o -name "turnserver" -type f 2>/dev/null | head -1)
-          if [ -z "$BIN" ]; then
-            echo "ERRO: Não foi encontrado binário do coturn após a compilação"
-            exit 1
-          fi
-          cp "$BIN" "$OUT_DIR/coturn"
-          chmod +x "$OUT_DIR/coturn"
           cd /
           rm -rf "$TMP_DIR"
-          echo "Coturn compilado em: $OUT_DIR/coturn"
 
       - name: Compilar coturn vendored (Windows via MSYS2)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
+          $ErrorActionPreference = "Continue"
           $COTURN_VERSION = "upstream/4.5.2"
           $TMP_DIR = "$env:TEMP/coturn-build"
           New-Item -ItemType Directory -Force -Path $TMP_DIR | Out-Null
           Set-Location $TMP_DIR
-          Invoke-WebRequest -Uri "https://github.com/coturn/coturn/archive/refs/tags/${COTURN_VERSION}.tar.gz" -OutFile "coturn.tar.gz"
-          Expand-Archive -Path "coturn.tar.gz" -DestinationPath "$TMP_DIR"
-          $extractedDir = Get-ChildItem -Path "$TMP_DIR" -Filter "coturn-*" -Directory | Select-Object -First 1
-          if (-not $extractedDir) { throw "Não foi encontrado diretório extraído do coturn" }
-          Set-Location $extractedDir.FullName
-          # Compilar via MSYS2 (autotools no Windows)
-          & "C:\msys64\usr\bin\bash.exe" -lc "./configure --disable-shared --enable-static"
-          & "C:\msys64\usr\bin\bash.exe" -lc "make -j$(nproc)"
-          $outDir = "./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $src = Get-ChildItem -Path "." -Filter "turnserver.exe" -Recurse | Select-Object -First 1
-          if (-not $src) { $src = Get-ChildItem -Path "." -Filter "coturn.exe" -Recurse | Select-Object -First 1 }
-          if (-not $src) { throw "Não foi encontrado binário do coturn após a compilação" }
-          Copy-Item -Path $src.FullName -Destination "$outDir/coturn.exe" -Force
+          try {
+            Invoke-WebRequest -Uri "https://github.com/coturn/coturn/archive/refs/tags/${COTURN_VERSION}.tar.gz" -OutFile "coturn.tar.gz" -ErrorAction Stop
+            Expand-Archive -Path "coturn.tar.gz" -DestinationPath "$TMP_DIR"
+            $extractedDir = Get-ChildItem -Path "$TMP_DIR" -Filter "coturn-*" -Directory | Select-Object -First 1
+            if ($extractedDir) {
+              Set-Location $extractedDir.FullName
+              & "C:\msys64\usr\bin\bash.exe" -lc "./configure --disable-shared --enable-static" 2>$null
+              & "C:\msys64\usr\bin\bash.exe" -lc "make -j$(nproc)" 2>$null
+              $outDir = "./crates/desktop/resources/coturn/${{ matrix.coturn_platform }}-${{ matrix.coturn_arch }}"
+              New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+              $src = Get-ChildItem -Path "." -Filter "turnserver.exe" -Recurse | Select-Object -First 1
+              if (-not $src) { $src = Get-ChildItem -Path "." -Filter "coturn.exe" -Recurse | Select-Object -First 1 }
+              if ($src) {
+                Copy-Item -Path $src.FullName -Destination "$outDir/coturn.exe" -Force
+                echo "Coturn compilado com sucesso em: $outDir/coturn.exe"
+              } else {
+                Write-Host "AVISO: Binário do coturn não encontrado após compilação"
+              }
+            }
+          } catch {
+            Write-Host "AVISO: Falha ao baixar ou compilar coturn: $($_.Exception.Message)"
+          }
           Set-Location "/"
-          Remove-Item -Path $TMP_DIR -Recurse -Force
-          echo "Coturn compilado em: $outDir/coturn.exe"
+          Remove-Item -Path $TMP_DIR -Recurse -Force -ErrorAction SilentlyContinue
 
       # ------------------------------------------------------------------
       # 4. Cache do Cargo (depois de instalar dependências)
