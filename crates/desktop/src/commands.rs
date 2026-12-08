@@ -25,9 +25,6 @@ const ABORT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 pub struct CreateRequest {
     pub name: String,
     pub audio: bool,
-    /// Se o host deve subir um servidor TURN (coturn) temporário para
-    /// auxiliar convidados atrás de NATs restritivos.
-    pub enable_turn: bool,
 }
 
 /// Dados da tela de entrada para entrar com um convite.
@@ -168,7 +165,7 @@ pub async fn start_session(
 
 /// Cria uma chamada. O host sobe seu próprio Rendezvous local.
 /// Se UPnP estiver ativado, tenta abrir a porta 9000 no roteador.
-/// Se `enable_turn` for true, sobe um servidor TURN (coturn) temporário
+/// O servidor TURN (coturn) é sempre subido automaticamente pelo host
 /// para auxiliar convidados atrás de NATs restritivos.
 #[tauri::command]
 pub async fn create_call(
@@ -183,38 +180,22 @@ pub async fn create_call(
     let mut settings = AppSettings::load();
     let name = display_name(request.name);
 
-    // Sobe o coturn temporário se o host solicitou TURN.
-    // Isso acontece ANTES de criar a sessão para que as credenciais
-    // estejam disponíveis no Rendezvous quando o convidado se registrar.
+    // O servidor TURN (coturn) é sempre subido automaticamente pelo host para
+    // auxiliar convidados atrás de NATs restritivos. Não precisa de configuração.
     let mut turn_server: Option<TurnServer> = None;
-    if request.enable_turn {
-        match TurnServer::spawn().await {
-            Ok(ts) => {
-                turn_server = Some(ts);
-                log::info!(
-                    "coturn temporário iniciado: {}",
-                    turn_server.as_ref().unwrap().config().turn_url
-                );
-            }
-            Err(error) => {
-                log::warn!("não foi possível iniciar o coturn: {error}");
-                return Err(format!("não foi possível iniciar o servidor TURN: {error}"));
-            }
+    match TurnServer::spawn().await {
+        Ok(ts) => {
+            turn_server = Some(ts);
+            log::info!(
+                "coturn temporário iniciado: {}",
+                turn_server.as_ref().unwrap().config().turn_url
+            );
         }
-    }
-
-    // Constrói a configuração de transporte com credenciais TURN se configuradas
-    // nas settings (para uso direto do WebRTC, independente do coturn).
-    let mut transport = TransportConfig::default();
-    if let (Some(url), Some(username), Some(password)) = (
-        &settings.turn_url,
-        &settings.turn_username,
-        &settings.turn_password,
-    ) {
-        transport = transport
-            .with_turn(url.clone(), username.clone(), password.clone())
-            .map_err(|e| format!("configuração TURN inválida: {e}"))?;
-        log::info!("servidor TURN configurado: {}", url);
+        Err(error) => {
+            // Sem TURN, a chamada ainda pode funcionar se a conexão direta P2P
+            // for possível. Apenas avisa no log.
+            log::warn!("não foi possível iniciar o coturn (TURN desabilitado): {error}");
+        }
     }
 
     // Validação cedo: se o usuário deixou o placeholder ou uma URL inválida,
@@ -285,6 +266,10 @@ pub async fn create_call(
         }
     }
 
+    // Configuração de transporte padrão (sem credenciais TURN manuais - o
+    // coturn temporário do host é usado via turn_config no SessionConfig).
+    let transport = TransportConfig::default();
+
     let mut mode = signaling_mode(&settings).await?;
     // Se detectamos uma porta diferente de 9000, atualiza o bind do servidor
     // para escutar nessa porta (caso a padrão esteja ocupada).
@@ -351,25 +336,12 @@ pub async fn join_call(
     request: JoinRequest,
 ) -> Result<SessionStatus, String> {
     let invite_text = request.invite.trim();
-    let mut config = SessionConfig::join_from_invite(
+    let config = SessionConfig::join_from_invite(
         invite_text,
         display_name(request.name),
         request.audio,
     )
     .map_err(|_| "convite inválido".to_owned())?;
-
-    // Aplica credenciais TURN se configuradas nas settings.
-    let settings = AppSettings::load();
-    if let (Some(url), Some(username), Some(password)) = (
-        &settings.turn_url,
-        &settings.turn_username,
-        &settings.turn_password,
-    ) {
-        config.transport = config
-            .transport
-            .with_turn(url.clone(), username.clone(), password.clone())
-            .map_err(|e| format!("configuração TURN inválida: {e}"))?;
-    }
 
     // Extrai o host do convite para tentar outras portas se a conexão falhar.
     let host = config

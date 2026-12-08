@@ -19,12 +19,6 @@ pub struct AppSettings {
     pub auto_detect_ip: Option<bool>,
     /// Se o port forwarding automático (UPnP) deve ser tentado ao criar chamada.
     pub auto_upnp: Option<bool>,
-    /// URL do servidor TURN (ex.: turn:turn.example.com:3478 ou turns:...).
-    pub turn_url: Option<String>,
-    /// Usuário do servidor TURN.
-    pub turn_username: Option<String>,
-    /// Senha do servidor TURN.
-    pub turn_password: Option<String>,
 }
 
 impl AppSettings {

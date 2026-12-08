@@ -30,9 +30,6 @@ const el = {
   upnpToggle: document.querySelector("#upnp-toggle"),
   upnpStatus: document.querySelector("#upnp-status"),
   upnpTest: document.querySelector("#upnp-test"),
-  turnUrl: document.querySelector("#turn-url"),
-  turnUsername: document.querySelector("#turn-username"),
-  turnPassword: document.querySelector("#turn-password"),
   themeDark: document.querySelector("#theme-dark"),
   themeLight: document.querySelector("#theme-light"),
   settingsSave: document.querySelector("#settings-save"),
@@ -228,7 +225,6 @@ async function startCall(kind) {
         ? {
             name: el.name.value.trim() || "Você",
             audio: true,
-            enable_turn: true,
           }
         : {
             name: el.name.value.trim() || "Você",
@@ -358,9 +354,6 @@ async function loadSettingsIntoUI() {
     const settings = await invoke("settings_load");
     el.advertiseUrl.value = settings.advertise_url || "";
     el.upnpToggle.checked = settings.auto_upnp || false;
-    el.turnUrl.value = settings.turn_url || "";
-    el.turnUsername.value = settings.turn_username || "";
-    el.turnPassword.value = settings.turn_password || "";
     // Tema
     const theme = settings.theme || "dark";
     applyTheme(theme, false);
@@ -377,9 +370,6 @@ async function saveSettings() {
     theme,
     auto_detect_ip: false,
     auto_upnp: el.upnpToggle.checked,
-    turn_url: el.turnUrl.value.trim() || null,
-    turn_username: el.turnUsername.value.trim() || null,
-    turn_password: el.turnPassword.value.trim() || null,
   };
   try {
     await invoke("settings_save", { settings });
