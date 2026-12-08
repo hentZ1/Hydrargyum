@@ -186,10 +186,12 @@ pub async fn create_call(
     match TurnServer::spawn().await {
         Ok(ts) => {
             turn_server = Some(ts);
-            log::info!(
-                "coturn temporário iniciado: {}",
-                turn_server.as_ref().unwrap().config().turn_url
-            );
+            if let Some(ref ts) = turn_server {
+                log::info!(
+                    "coturn temporário iniciado: {}",
+                    ts.config().turn_url
+                );
+            }
         }
         Err(error) => {
             // Sem TURN, a chamada ainda pode funcionar se a conexão direta P2P
@@ -373,10 +375,10 @@ pub async fn join_call(
             Err(error) => {
                 last_error = Some(session_error(error));
                 // Se o erro não é de conexão/timeout, não adianta tentar outras portas.
-                if !last_error.as_ref().unwrap().contains("tempo limite")
-                    && !last_error.as_ref().unwrap().contains("Timeout")
-                {
-                    break;
+                if let Some(ref err) = last_error {
+                    if !err.contains("tempo limite") && !err.contains("Timeout") {
+                        break;
+                    }
                 }
                 log::debug!("porta {port} falhou, tentando próxima");
             }

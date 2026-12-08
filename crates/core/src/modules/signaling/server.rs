@@ -364,6 +364,7 @@ where
         HANDSHAKE_TIMEOUT,
         accept_hdr_async_with_config(
             stream,
+            #[allow(clippy::result_large_err)]
             move |request: &Request, response| {
                 if let Some(value) = request.headers().get("x-forwarded-for") {
                     // O salto mais à direita é o acrescentado pelo proxy de
@@ -373,7 +374,10 @@ where
                         .ok()
                         .and_then(|text| text.split(',').next_back())
                         .and_then(|text| IpAddr::from_str(text.trim()).ok());
-                    *forwarded_for_callback.lock().unwrap() = candidate;
+                    *forwarded_for_callback.lock().unwrap_or_else(|e| {
+                        log::warn!("mutex de X-Forwarded-For envenenado: {e}");
+                        e.into_inner()
+                    }) = candidate;
                 }
                 Ok::<_, ErrorResponse>(response)
             },
@@ -390,7 +394,10 @@ where
         .iter()
         .any(|prefix| prefix.contains(socket_ip));
     let client_ip = if trusted {
-        forwarded.lock().unwrap().take().unwrap_or(socket_ip)
+        forwarded.lock().unwrap_or_else(|e| {
+            log::warn!("mutex de forwarded envenenado: {e}");
+            e.into_inner()
+        }).take().unwrap_or(socket_ip)
     } else {
         socket_ip
     };

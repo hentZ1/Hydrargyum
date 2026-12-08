@@ -70,6 +70,11 @@ impl RoomSecret {
         self.0.len()
     }
 
+    /// Retorna `true` se o segredo estiver vazio.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Retorna os bytes internos do segredo.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
