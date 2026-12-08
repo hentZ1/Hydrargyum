@@ -4,9 +4,6 @@ version = "0.2.0"
 description = "Interface desktop do Hydrargyum"
 edition = "2024"
 
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
-
 [dependencies]
 dirs = "5.0"
 env_logger = "0.11"
